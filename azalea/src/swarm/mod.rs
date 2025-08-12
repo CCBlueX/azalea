@@ -10,10 +10,9 @@ use std::{
     collections::{HashMap, hash_map},
     future::Future,
     mem,
-    net::SocketAddr,
     sync::{
         Arc,
-        atomic::{self, AtomicBool},
+        atomic::{self, AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
 };
@@ -30,10 +29,10 @@ use azalea_protocol::{ServerAddress, resolver};
 use azalea_world::InstanceContainer;
 use bevy_app::{App, PluginGroup, PluginGroupBuilder, Plugins, SubApp};
 use bevy_ecs::prelude::*;
-use futures::future::{BoxFuture, join_all};
+use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use tokio::{sync::mpsc, time::sleep};
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{BoxHandleFn, DefaultBotPlugins, HandleFn, JoinOpts, NoState, StartError};
 
@@ -50,11 +49,13 @@ use crate::{BoxHandleFn, DefaultBotPlugins, HandleFn, JoinOpts, NoState, StartEr
 pub struct Swarm {
     pub ecs_lock: Arc<Mutex<World>>,
 
-    // the address is public and mutable so plugins can change it
-    pub resolved_address: Arc<RwLock<SocketAddr>>,
+    // original hostname (may be changed by plugins)
     pub address: Arc<RwLock<ServerAddress>>,
 
     pub instance_container: Arc<RwLock<InstanceContainer>>,
+
+    /// Unix timestamp in milliseconds until which spawning new accounts is paused (0 = no pause)
+    pub pause_until: Arc<AtomicI64>,
 
     /// This is used internally to make the client handler function work.
     bots_tx: mpsc::UnboundedSender<(Option<Event>, Client)>,
@@ -79,11 +80,12 @@ where
 {
     // SubApp is used instead of App to make it Send
     pub(crate) app: SubApp,
-    /// The accounts and proxies that are going to join the server.
-    pub(crate) accounts: Vec<(Account, JoinOpts)>,
-    /// The individual bot states. This must be the same length as `accounts`,
-    /// since each bot gets one state.
-    pub(crate) states: Vec<S>,
+    /// Optional dynamic account supplier. If set, this will be called
+    /// sequentially (respecting `join_delay` if present) to obtain the next
+    /// `(Account, State, JoinOpts)` triple. Returning `None` from the supplier
+    /// signals that no more accounts should be created and triggers the
+    /// `SwarmEvent::Login` event.
+    pub(crate) account_supplier: Option<Arc<dyn Fn(usize) -> Option<(Account, S, JoinOpts)> + Send + Sync>>,
     /// The state for the overall swarm.
     pub(crate) swarm_state: SS,
     /// The function that's called every time a bot receives an [`Event`].
@@ -143,14 +145,8 @@ impl SwarmBuilder<NoState, NoSwarmState, (), ()> {
     #[must_use]
     pub fn new_without_plugins() -> Self {
         SwarmBuilder {
-            // we create the app here so plugins can add onto it.
-            // the schedules won't run until [`Self::start`] is called.
-
-            // `App::new()` is used instead of `SubApp::new()` so the necessary resources are
-            // initialized
             app: mem::take(App::new().main_mut()),
-            accounts: Vec::new(),
-            states: Vec::new(),
+            account_supplier: None,
             swarm_state: NoSwarmState,
             handler: None,
             swarm_handler: None,
@@ -205,13 +201,15 @@ where
         S: Send + Sync + Clone + Component + Default + 'static,
     {
         SwarmBuilder {
+            app: self.app,
+            account_supplier: None, // reset supplier because its state type changed
+            swarm_state: self.swarm_state,
             handler: Some(Box::new(move |bot, event, state: S| {
                 Box::pin(handler(bot, event, state))
             })),
-            // if we added accounts before the State was set, we've gotta set it to the default now
-            states: vec![S::default(); self.accounts.len()],
-            app: self.app,
-            ..self
+            swarm_handler: self.swarm_handler,
+            join_delay: self.join_delay,
+            reconnect_after: self.reconnect_after,
         }
     }
 }
@@ -267,8 +265,7 @@ where
         SwarmBuilder {
             handler: self.handler,
             app: self.app,
-            accounts: self.accounts,
-            states: self.states,
+            account_supplier: self.account_supplier,
             swarm_state: SS::default(),
             swarm_handler: Some(Box::new(move |swarm, event, state| {
                 Box::pin(handler(swarm, event, state))
@@ -286,67 +283,19 @@ where
     R: Send + 'static,
     SR: Send + 'static,
 {
-    /// Add a vec of [`Account`]s to the swarm.
+    /// Provide a dynamic account supplier instead of pre-defining accounts.
     ///
-    /// Use [`Self::add_account`] to only add one account. If you want the
-    /// clients to have different default states, add them one at a time with
-    /// [`Self::add_account_with_state`].
-    ///
-    /// By default, every account will join at the same time, you can add a
-    /// delay with [`Self::join_delay`].
+    /// The closure is called with the index (starting at 0) of the account to
+    /// create. Return `Some((Account, State, JoinOpts))` to spawn a bot, or
+    /// `None` to indicate there are no more accounts (this will then fire the
+    /// `SwarmEvent::Login` event). When a supplier is set, any accounts added
+    /// previously via `add_account*` APIs are ignored.
     #[must_use]
-    pub fn add_accounts(mut self, accounts: Vec<Account>) -> Self
+    pub fn account_supplier<F>(mut self, f: F) -> Self
     where
-        S: Default,
+        F: Fn(usize) -> Option<(Account, S, JoinOpts)> + Send + Sync + 'static,
     {
-        for account in accounts {
-            self = self.add_account(account);
-        }
-
-        self
-    }
-
-    /// Add a single new [`Account`] to the swarm. Use [`Self::add_accounts`] to
-    /// add multiple accounts at a time.
-    ///
-    /// This will make the state for this client be the default, use
-    /// [`Self::add_account_with_state`] to avoid that.
-    #[must_use]
-    pub fn add_account(self, account: Account) -> Self
-    where
-        S: Default,
-    {
-        self.add_account_with_state_and_opts(account, S::default(), JoinOpts::default())
-    }
-
-    /// Add an account with a custom initial state. Use just
-    /// [`Self::add_account`] to use the Default implementation for the state.
-    #[must_use]
-    pub fn add_account_with_state(self, account: Account, state: S) -> Self {
-        self.add_account_with_state_and_opts(account, state, JoinOpts::default())
-    }
-
-    /// Add an account with a custom initial state. Use just
-    /// [`Self::add_account`] to use the Default implementation for the state.
-    #[must_use]
-    pub fn add_account_with_opts(self, account: Account, opts: JoinOpts) -> Self
-    where
-        S: Default,
-    {
-        self.add_account_with_state_and_opts(account, S::default(), opts)
-    }
-
-    /// Same as [`Self::add_account_with_state`], but allow passing in custom
-    /// join options.
-    #[must_use]
-    pub fn add_account_with_state_and_opts(
-        mut self,
-        account: Account,
-        state: S,
-        join_opts: JoinOpts,
-    ) -> Self {
-        self.accounts.push((account, join_opts));
-        self.states.push(state);
+        self.account_supplier = Some(Arc::new(f));
         self
     }
 
@@ -417,11 +366,9 @@ where
         address: impl TryInto<ServerAddress>,
         default_join_opts: JoinOpts,
     ) -> Result<!, StartError> {
-        assert_eq!(
-            self.accounts.len(),
-            self.states.len(),
-            "There must be exactly one state per bot."
-        );
+        if self.account_supplier.is_none() {
+            debug!("No account supplier provided; nothing to spawn.");
+        }
 
         debug!("Starting Azalea {}", env!("CARGO_PKG_VERSION"));
 
@@ -432,11 +379,7 @@ where
         };
 
         let address: ServerAddress = default_join_opts.custom_address.clone().unwrap_or(address);
-        let resolved_address = if let Some(a) = default_join_opts.custom_resolved_address {
-            a
-        } else {
-            resolver::resolve_address(&address).await?
-        };
+        // we no longer resolve here; resolution happens per-join for randomness
 
         let instance_container = Arc::new(RwLock::new(InstanceContainer::default()));
 
@@ -452,10 +395,9 @@ where
 
         let swarm = Swarm {
             ecs_lock: ecs_lock.clone(),
-
-            resolved_address: Arc::new(RwLock::new(resolved_address)),
             address: Arc::new(RwLock::new(address)),
             instance_container,
+            pause_until: Arc::new(AtomicI64::new(0)),
 
             bots_tx,
 
@@ -486,32 +428,38 @@ where
         // of it
         let swarm_clone = swarm.clone();
         let join_delay = self.join_delay;
-        let accounts = self.accounts.clone();
-        let states = self.states.clone();
+        let account_supplier = self.account_supplier.clone();
 
         tokio::spawn(async move {
-            if let Some(join_delay) = join_delay {
-                // if there's a join delay, then join one by one
-                for ((account, bot_join_opts), state) in accounts.iter().zip(states) {
+            if let Some(supplier) = account_supplier {
+                // dynamic supplier mode: sequentially request accounts until None
+                let mut index = 0usize;
+                loop {
+                    // pause support
+                    loop {
+                        let until_ms = swarm_clone.pause_until.load(Ordering::Relaxed);
+                        if until_ms <= 0 { break; }
+                        let now_ms = {
+                            use std::time::{SystemTime, UNIX_EPOCH};
+                            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+                        };
+                        if now_ms >= until_ms {
+                            let _ = swarm_clone.pause_until.compare_exchange(until_ms, 0, Ordering::Relaxed, Ordering::Relaxed);
+                            break;
+                        }
+                        let sleep_for = (until_ms - now_ms) as u64;
+                        tokio::time::sleep(Duration::from_millis(sleep_for.min(5_000))).await;
+                    }
+
+                    let Some((account, state, bot_join_opts)) = supplier(index) else { break; };
                     let mut join_opts = default_join_opts.clone();
-                    join_opts.update(bot_join_opts);
-                    let _ = swarm_clone.add_with_opts(account, state, &join_opts).await;
-                    tokio::time::sleep(join_delay).await;
+                    join_opts.update(&bot_join_opts);
+                    let _ = swarm_clone.add_with_opts(&account, state, &join_opts).await;
+                    index += 1;
+                    if let Some(delay) = join_delay {
+                        tokio::time::sleep(delay).await;
+                    }
                 }
-            } else {
-                // otherwise, join all at once
-                let swarm_borrow = &swarm_clone;
-                join_all(accounts.iter().zip(states).map(
-                    |((account, bot_join_opts), state)| async {
-                        let mut join_opts = default_join_opts.clone();
-                        join_opts.update(bot_join_opts);
-                        let _ = swarm_borrow
-                            .clone()
-                            .add_with_opts(account, state, &join_opts)
-                            .await;
-                    },
-                ))
-                .await;
             }
 
             swarm_tx.send(SwarmEvent::Login).unwrap();
@@ -718,9 +666,10 @@ impl Swarm {
             .custom_address
             .clone()
             .unwrap_or_else(|| self.address.read().clone());
-        let resolved_address = join_opts
-            .custom_resolved_address
-            .unwrap_or_else(|| *self.resolved_address.read());
+        let resolved_address = match join_opts.custom_resolved_address {
+            Some(addr) => addr,
+            None => resolver::resolve_address(&address).await?,
+        };
         let proxy = join_opts.proxy.clone();
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -879,6 +828,32 @@ impl Swarm {
         let mut ecs = self.ecs_lock.lock();
         let mut query = ecs.query_filtered::<Entity, With<LocalEntity>>();
         query.iter(&ecs).collect::<Box<[Entity]>>()
+    }
+
+    /// Pause spawning new accounts for the given duration.
+    pub fn pause_for(&self, duration: Duration) {
+        let deadline = {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+        } + duration.as_millis() as i64;
+        self.pause_until.store(deadline, Ordering::Relaxed);
+    }
+
+    /// Set an absolute pause deadline (Unix millis). Set to 0 to unpause.
+    pub fn set_pause_until_millis(&self, millis: i64) {
+        self.pause_until.store(millis, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.pause_until.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn remaining_pause_millis(&self) -> i64 {
+        let until = self.pause_until.load(Ordering::Relaxed);
+        if until <= 0 { return 0; }
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        (until - now).max(0)
     }
 }
 

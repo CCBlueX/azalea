@@ -166,12 +166,7 @@ where
     S: Default + Send + Sync + Clone + Component + 'static,
     R: Send + 'static,
 {
-    /// Set the client state instead of initializing defaults.
-    #[must_use]
-    pub fn set_state(mut self, state: S) -> Self {
-        self.swarm.states = vec![state];
-        self
-    }
+
     /// Add a group of plugins to the client.
     ///
     /// See [`Self::new_without_plugins`] to learn how to disable default
@@ -196,46 +191,6 @@ where
     pub fn reconnect_after(mut self, delay: impl Into<Option<Duration>>) -> Self {
         self.swarm.reconnect_after = delay.into();
         self
-    }
-
-    /// Build this `ClientBuilder` into an actual [`Client`] and join the given
-    /// server. If the client can't join, it'll keep retrying forever until it
-    /// can.
-    ///
-    /// The `address` argument can be a `&str`, [`ServerAddress`], or anything
-    /// that implements `TryInto<ServerAddress>`.
-    ///
-    /// # Errors
-    ///
-    /// This will error if the given address is invalid or couldn't be resolved
-    /// to a Minecraft server.
-    ///
-    /// [`ServerAddress`]: azalea_protocol::ServerAddress
-    pub async fn start(
-        mut self,
-        account: Account,
-        address: impl TryInto<ServerAddress>,
-    ) -> Result<!, StartError> {
-        self.swarm.accounts = vec![(account, JoinOpts::default())];
-        if self.swarm.states.is_empty() {
-            self.swarm.states = vec![S::default()];
-        }
-        self.swarm.start(address).await
-    }
-
-    /// Do the same as [`Self::start`], but allow passing in custom join
-    /// options.
-    pub async fn start_with_opts(
-        mut self,
-        account: Account,
-        address: impl TryInto<ServerAddress>,
-        opts: JoinOpts,
-    ) -> Result<!, StartError> {
-        self.swarm.accounts = vec![(account, opts.clone())];
-        if self.swarm.states.is_empty() {
-            self.swarm.states = vec![S::default()];
-        }
-        self.swarm.start_with_default_opts(address, opts).await
     }
 }
 impl Default for ClientBuilder<NoState, ()> {
