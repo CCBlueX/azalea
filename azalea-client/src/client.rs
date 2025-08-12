@@ -420,11 +420,13 @@ impl Client {
     /// receives the login packet, its true position may be set ticks
     /// later.
     pub fn position(&self) -> Vec3 {
-        Vec3::from(
-            &self
-                .get_component::<Position>()
-                .expect("the client's position hasn't been initialized yet"),
-        )
+        let ecs = self.ecs.lock();
+        if let Some(p) = ecs.get::<Position>(self.entity) {
+            Vec3::from(p)
+        } else {
+            // not initialized yet; return 0 vector
+            Vec3::ZERO
+        }
     }
 
     /// Get the position of this client's eyes.

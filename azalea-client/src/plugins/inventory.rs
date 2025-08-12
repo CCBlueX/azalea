@@ -739,10 +739,17 @@ fn handle_menu_opened_event(
     mut query: Query<&mut Inventory>,
 ) {
     for event in events.read() {
-        let mut inventory = query.get_mut(event.entity).unwrap();
-        inventory.id = event.window_id;
-        inventory.container_menu = Some(Menu::from_kind(event.menu_type));
-        inventory.container_menu_title = Some(event.title.clone());
+        // Previously unwrapped; this can panic if Inventory isn't on the entity yet due to ordering.
+        if let Ok(mut inventory) = query.get_mut(event.entity) {
+            inventory.id = event.window_id;
+            inventory.container_menu = Some(Menu::from_kind(event.menu_type));
+            inventory.container_menu_title = Some(event.title.clone());
+        } else {
+            warn!(
+                ?event.entity,
+                "MenuOpenedEvent received for entity without Inventory; skipping"
+            );
+        }
     }
 }
 
@@ -764,7 +771,10 @@ fn handle_container_close_event(
     mut commands: Commands,
 ) {
     for event in events.read() {
-        let (entity, inventory) = query.get(event.entity).unwrap();
+        let Ok((entity, inventory)) = query.get(event.entity) else {
+            warn!(?event.entity, "CloseContainerEvent for entity without Inventory; skipping");
+            continue;
+        };
         if event.id != inventory.id {
             warn!(
                 "Tried to close container with ID {}, but the current container ID is {}",
@@ -797,7 +807,10 @@ pub fn handle_client_side_close_container_event(
     mut query: Query<&mut Inventory>,
 ) {
     for event in events.read() {
-        let mut inventory = query.get_mut(event.entity).unwrap();
+        let Ok(mut inventory) = query.get_mut(event.entity) else {
+            warn!(?event.entity, "ClientSideCloseContainerEvent for entity without Inventory; skipping");
+            continue;
+        };
 
         // copy the Player part of the container_menu to the inventory_menu
         if let Some(inventory_menu) = inventory.container_menu.take() {
@@ -840,7 +853,10 @@ pub fn handle_container_click_event(
     mut commands: Commands,
 ) {
     for event in events.read() {
-        let (entity, mut inventory, player_abilities) = query.get_mut(event.entity).unwrap();
+        let Ok((entity, mut inventory, player_abilities)) = query.get_mut(event.entity) else {
+            warn!(?event.entity, "ContainerClickEvent for entity without Inventory; skipping");
+            continue;
+        };
         if inventory.id != event.window_id {
             error!(
                 "Tried to click container with ID {}, but the current container ID is {}. Click packet won't be sent.",
@@ -894,7 +910,10 @@ fn handle_set_container_content_event(
     mut query: Query<&mut Inventory>,
 ) {
     for event in events.read() {
-        let mut inventory = query.get_mut(event.entity).unwrap();
+        let Ok(mut inventory) = query.get_mut(event.entity) else {
+            warn!(?event.entity, "SetContainerContentEvent for entity without Inventory; skipping");
+            continue;
+        };
 
         if event.container_id != inventory.id {
             warn!(
@@ -925,7 +944,10 @@ fn handle_set_selected_hotbar_slot_event(
     mut query: Query<&mut Inventory>,
 ) {
     for event in events.read() {
-        let mut inventory = query.get_mut(event.entity).unwrap();
+        let Ok(mut inventory) = query.get_mut(event.entity) else {
+            warn!(?event.entity, "SetSelectedHotbarSlotEvent for entity without Inventory; skipping");
+            continue;
+        };
 
         // if the slot is already selected, don't send a packet
         if inventory.selected_hotbar_slot == event.slot {

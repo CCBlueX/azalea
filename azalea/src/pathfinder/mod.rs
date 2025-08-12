@@ -262,12 +262,11 @@ pub fn goto_listener(
     let thread_pool = AsyncComputeTaskPool::get();
 
     for event in events.read() {
-        let Ok((mut pathfinder, executing_path, position, instance_name, inventory, custom_state)) =
-            query.get_mut(event.entity)
-        else {
-            warn!("got goto event for an entity that can't pathfind");
-            continue;
-        };
+        let Ok((mut pathfinder, executing_path, position, instance_name, inventory, custom_state)) = query
+            .get_mut(event.entity) else {
+                warn!("path_found_listener: entity {:?} missing Pathfinder component; discarding path result", event.entity);
+                continue;
+            };
 
         if event.goal.success(BlockPos::from(position)) {
             // we're already at the goal, nothing to do
@@ -515,9 +514,14 @@ pub fn path_found_listener(
     mut commands: Commands,
 ) {
     for event in events.read() {
-        let (mut pathfinder, executing_path, instance_name, inventory, custom_state) = query
-            .get_mut(event.entity)
-            .expect("Path found for an entity that doesn't have a pathfinder");
+        let Ok((mut pathfinder, executing_path, instance_name, inventory, custom_state)) = query.get_mut(event.entity) else {
+            warn!(
+                "path_found_listener: received PathFoundEvent for entity {:?} without required components; discarding",
+                event.entity
+            );
+            continue;
+        };
+
         if let Some(path) = &event.path {
             if let Some(mut executing_path) = executing_path {
                 let mut new_path = VecDeque::new();

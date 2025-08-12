@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use async_recursion::async_recursion;
 use hickory_resolver::{Name, TokioResolver, name_server::TokioConnectionProvider};
 use thiserror::Error;
+use rand::Rng;
 
 use crate::ServerAddress;
 
@@ -68,7 +69,11 @@ pub async fn resolve_address(address: &ServerAddress) -> Result<SocketAddr, Reso
     let lookup_ip = lookup_ip_result.map_err(|_| ResolverError::NoIp)?;
 
     Ok(SocketAddr::new(
-        lookup_ip.iter().next().unwrap(),
+        {
+            let mut rng = rand::rng();
+            let ips: Vec<_> = lookup_ip.iter().collect();
+            ips[rng.random_range(0..ips.len())]
+        },
         address.port,
     ))
 }

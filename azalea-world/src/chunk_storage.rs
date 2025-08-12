@@ -179,7 +179,7 @@ impl PartialChunkStorage {
     ) -> Result<(), BufReadError> {
         debug!("Replacing chunk at {:?}", pos);
         if !self.in_range(pos) {
-            warn!("Ignoring chunk since it's not in the view range: {pos:?}");
+            //warn!("Ignoring chunk since it's not in the view range: {pos:?}");
             return Ok(());
         }
 
@@ -200,10 +200,10 @@ impl PartialChunkStorage {
     /// Use [`ChunkStorage::get`] to get a chunk from the shared storage.
     pub fn limited_get(&self, pos: &ChunkPos) -> Option<&Arc<RwLock<Chunk>>> {
         if !self.in_range(pos) {
-            warn!(
-                "Chunk at {:?} is not in the render distance (center: {:?}, {} chunks)",
-                pos, self.view_center, self.chunk_radius,
-            );
+            //warn!(
+            //    "Chunk at {:?} is not in the render distance (center: {:?}, {} chunks)",
+            //    pos, self.view_center, self.chunk_radius,
+            //);
             return None;
         }
 

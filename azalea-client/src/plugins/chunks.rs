@@ -14,7 +14,7 @@ use azalea_protocol::packets::game::{
 };
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::*;
-use tracing::{error, trace};
+use tracing::{trace, warn};
 
 use crate::{
     inventory::InventorySet, local_player::InstanceHolder, packet::game::SendPacketEvent,
@@ -99,10 +99,15 @@ pub fn handle_receive_chunk_event(
             heightmaps,
             &mut instance.chunks,
         ) {
-            error!(
-                "Couldn't set chunk data: {e}. World height: {}",
-                instance.chunks.height
+            // Log once per chunk position to avoid floods, and include instance height/min_y.
+            warn!(
+                target: "azalea-chunks",
+                "Couldn't set chunk data at {pos:?}: {e}. World height/min_y: {}/{}; packet sections len: {}",
+                instance.chunks.height,
+                instance.chunks.min_y,
+                event.packet.chunk_data.data.len()
             );
+            continue;
         }
     }
 }

@@ -67,16 +67,24 @@ impl EntityCommand for RelativeEntityUpdate {
         let partial_entity_infos = &mut self.partial_world.write().entity_infos;
 
         if Some(entity.id()) == partial_entity_infos.owner_entity {
-            // if the entity owns this partial world, it's always allowed to update itself
             (self.update)(&mut entity);
             return;
         };
 
-        let entity_id = *entity.get::<MinecraftEntityId>().unwrap();
+        // If it's a local entity, do not apply relative updates and ensure the
+        // UpdatesReceived component is not present to avoid noisy warnings.
         if entity.contains::<LocalEntity>() {
-            // a client tried to update another client, which isn't allowed
+            if entity.get::<UpdatesReceived>().is_some() {
+                entity.remove::<UpdatesReceived>();
+            }
             return;
         }
+
+        // Safely get the MinecraftEntityId; if missing, skip applying.
+        let Some(&entity_id) = entity.get::<MinecraftEntityId>().map(|id| &*id) else {
+            // Entity doesn't have a MinecraftEntityId yet; ignore this update.
+            return;
+        };
 
         let this_client_updates_received = partial_entity_infos
             .updates_received
@@ -108,9 +116,28 @@ pub fn debug_detect_updates_received_on_local_entities(
     query: Query<Entity, (With<LocalEntity>, With<UpdatesReceived>)>,
 ) {
     for entity in &query {
-        warn!(
-            "Entity {:?} has both LocalEntity and UpdatesReceived",
-            entity
-        );
+        // Downgrade: only log once per second to avoid spam in large swarms.
+        static mut LAST_LOG: Option<std::time::Instant> = None;
+        let should_log = unsafe {
+            let now = std::time::Instant::now();
+            if let Some(last) = LAST_LOG {
+                if now.duration_since(last).as_millis() < 1000 {
+                    false
+                } else {
+                    LAST_LOG = Some(now);
+                    true
+                }
+            } else {
+                LAST_LOG = Some(now);
+                true
+            }
+        };
+        if should_log {
+            warn!(
+                target: "azalea-entity",
+                "Entity {:?} has both LocalEntity and UpdatesReceived",
+                entity
+            );
+        }
     }
 }

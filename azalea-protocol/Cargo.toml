@@ -42,6 +42,7 @@ tracing.workspace = true
 hickory-resolver = { workspace = true, features = ["tokio", "system-config"] }
 uuid.workspace = true
 crc32fast = { workspace = true, optional = true }
+rand.workspace = true
 
 [features]
 connecting = []

@@ -9,7 +9,6 @@ use bevy_ecs::{
     query::{Or, With, Without},
     system::Query,
 };
-use tracing::error;
 
 use super::VoxelShape;
 
@@ -76,18 +75,25 @@ pub fn get_entities(
         |_chunk_pos, entities_in_chunk| {
             // now check if the entity itself collides
             for &candidate in entities_in_chunk {
-                if Some(candidate) != source_entity && predicate(candidate) {
-                    let Ok(physics) = physics_query.get(candidate) else {
-                        error!(
-                            "Entity {candidate} (found from for_entities_in_chunks_colliding_with) is missing required components."
-                        );
-                        continue;
-                    };
+                // skip self
+                if Some(candidate) == source_entity {
+                    continue;
+                }
 
-                    let candidate_aabb = physics.bounding_box;
-                    if aabb.intersects_aabb(&candidate_aabb) {
-                        matches.push((candidate, physics.bounding_box));
-                    }
+                // Ensure entity has Physics before doing any other expensive checks.
+                let Ok(physics) = physics_query.get(candidate) else {
+                    // Entities without Physics (or filtered out by the query) can't collide.
+                    continue;
+                };
+
+                // Only consider collidable entity types (boats/shulkers)
+                if !predicate(candidate) {
+                    continue;
+                }
+
+                let candidate_aabb = physics.bounding_box;
+                if aabb.intersects_aabb(&candidate_aabb) {
+                    matches.push((candidate, candidate_aabb));
                 }
             }
         },
