@@ -1,18 +1,18 @@
 use std::{
-    fmt::{self, Display, Formatter},
+    fmt::{self, Display},
     str::FromStr,
 };
 
 use azalea_buf::AzBuf;
 
-#[derive(Clone, Copy, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Copy, Debug, PartialEq)]
 pub enum ObjectiveCriteria {
     Integer,
     Hearts,
 }
 
 impl Display for ObjectiveCriteria {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ObjectiveCriteria::Integer => write!(f, "integer"),
             ObjectiveCriteria::Hearts => write!(f, "hearts"),

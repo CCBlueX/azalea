@@ -1,24 +1,28 @@
-use azalea_client::{chat::SendChatEvent, InstanceHolder};
+use azalea_client::{chat::SendChatEvent, local_player::WorldHolder};
 use azalea_core::position::Vec3;
 use bevy_ecs::prelude::*;
 
 use super::ExecutingPath;
 
 /// A component that makes bots run /particle commands while pathfinding to show
-/// where they're going. This requires the bots to have server operator
-/// permissions, and it'll make them spam *a lot* of commands.
+/// where they're going.
+///
+/// This requires the bots to have server operator permissions, and it'll make
+/// them spam *a lot* of commands. You may want to run `/gamerule
+/// sendCommandFeedback false` to hide the "Displaying particle minecraft:dust"
+/// spam.
 ///
 /// ```
 /// # use azalea::prelude::*;
-/// # use azalea::pathfinder::PathfinderDebugParticles;
-/// # #[derive(Component, Clone, Default)]
+/// # use azalea::pathfinder::debug::PathfinderDebugParticles;
+/// # #[derive(Clone, Component, Default)]
 /// # pub struct State;
 ///
 /// async fn handle(mut bot: Client, event: azalea::Event, state: State) -> anyhow::Result<()> {
 ///     match event {
 ///         azalea::Event::Init => {
 ///             bot.ecs
-///                 .lock()
+///                 .write()
 ///                 .entity_mut(bot.entity)
 ///                 .insert(PathfinderDebugParticles);
 ///         }
@@ -31,10 +35,10 @@ use super::ExecutingPath;
 pub struct PathfinderDebugParticles;
 
 pub fn debug_render_path_with_particles(
-    mut query: Query<(Entity, &ExecutingPath, &InstanceHolder), With<PathfinderDebugParticles>>,
+    mut query: Query<(Entity, &ExecutingPath, &WorldHolder), With<PathfinderDebugParticles>>,
     // chat_events is Option because the tests don't have SendChatEvent
-    // and we have to use ResMut<Events> because bevy doesn't support Option<EventWriter>
-    chat_events: Option<ResMut<Events<SendChatEvent>>>,
+    // and we have to use ResMut<Messages> because bevy doesn't support Option<MessageWriter>
+    chat_events: Option<ResMut<Messages<SendChatEvent>>>,
     mut tick_count: Local<usize>,
 ) {
     let Some(mut chat_events) = chat_events else {
@@ -46,25 +50,26 @@ pub fn debug_render_path_with_particles(
         *tick_count += 1;
         return;
     }
-    for (entity, executing_path, instance_holder) in &mut query {
+    for (entity, executing_path, world_holder) in &mut query {
         if executing_path.path.is_empty() {
             continue;
         }
 
-        let chunks = &instance_holder.instance.read().chunks;
+        let chunks = &world_holder.shared.read().chunks;
 
         let mut start = executing_path.last_reached_node;
-        for (i, movement) in executing_path.path.iter().enumerate() {
+        for (i, edge) in executing_path.path.iter().enumerate() {
+            let movement = &edge.movement;
             let end = movement.target;
 
             let start_vec3 = start.center();
             let end_vec3 = end.center();
 
-            let step_count = (start_vec3.distance_squared_to(&end_vec3).sqrt() * 4.0) as usize;
+            let step_count = (start_vec3.distance_to(end_vec3) * 4.0) as usize;
 
-            let target_block_state = chunks.get_block_state(&movement.target).unwrap_or_default();
+            let target_block_state = chunks.get_block_state(movement.target).unwrap_or_default();
             let above_target_block_state = chunks
-                .get_block_state(&movement.target.up(1))
+                .get_block_state(movement.target.up(1))
                 .unwrap_or_default();
             // this isn't foolproof, there might be another block that could be mined
             // depending on the move, but it's good enough for debugging
@@ -89,17 +94,17 @@ pub fn debug_render_path_with_particles(
                     z: start_vec3.z + (end_vec3.z - start_vec3.z) * percent,
                 };
                 let particle_command = format!(
-                "/particle dust{{color:[{r},{g},{b}],scale:{size}}} {start_x} {start_y} {start_z} {delta_x} {delta_y} {delta_z} 0 {count}",
-                size = 1,
-                start_x = pos.x,
-                start_y = pos.y,
-                start_z = pos.z,
-                delta_x = 0,
-                delta_y = 0,
-                delta_z = 0,
-                count = 1
-            );
-                chat_events.send(SendChatEvent {
+                    "/particle dust{{color:[{r},{g},{b}],scale:{size}}} {start_x} {start_y} {start_z} {delta_x} {delta_y} {delta_z} 0 {count}",
+                    size = 1,
+                    start_x = pos.x,
+                    start_y = pos.y,
+                    start_z = pos.z,
+                    delta_x = 0,
+                    delta_y = 0,
+                    delta_z = 0,
+                    count = 1
+                );
+                chat_events.write(SendChatEvent {
                     entity,
                     content: particle_command,
                 });

@@ -1,106 +1,88 @@
-use std::{collections::HashMap, io, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
-use azalea_auth::game_profile::GameProfile;
 use azalea_core::game_type::GameMode;
-use azalea_entity::Dead;
-use azalea_protocol::packets::game::c_player_abilities::ClientboundPlayerAbilities;
-use azalea_world::{Instance, PartialInstance};
+use azalea_world::{PartialWorld, World};
 use bevy_ecs::{component::Component, prelude::*};
 use derive_more::{Deref, DerefMut};
 use parking_lot::RwLock;
-use thiserror::Error;
-use tokio::sync::mpsc;
-use tracing::error;
 use uuid::Uuid;
 
-use crate::{
-    events::{Event as AzaleaEvent, LocalPlayerEvents},
-    ClientInformation, PlayerInfo,
-};
+use crate::{ClientInformation, player::PlayerInfo};
 
-/// A component that keeps strong references to our [`PartialInstance`] and
-/// [`Instance`] for local players.
-#[derive(Component, Clone)]
-pub struct InstanceHolder {
-    /// The partial instance is the world this client currently has loaded. It
-    /// has a limited render distance.
-    pub partial_instance: Arc<RwLock<PartialInstance>>,
-    /// The world is the combined [`PartialInstance`]s of all clients in the
-    /// same world. (Only relevant if you're using a shared world, i.e. a
-    /// swarm)
-    pub instance: Arc<RwLock<Instance>>,
-}
-
-/// A component only present in players that contains the [`GameProfile`] (which
-/// you can use to get a player's name).
+/// A component that keeps strong references to our [`PartialWorld`] and
+/// [`World`] for local players.
 ///
-/// Note that it's possible for this to be missing in a player if the server
-/// never sent the player info for them (though this is uncommon).
-#[derive(Component, Clone, Debug, Deref, DerefMut)]
-pub struct GameProfileComponent(pub GameProfile);
+/// This can also act as a convenient way to access the player's `World`, since
+/// the alternative is to look up the player's [`WorldName`] in the [`Worlds`]
+/// resource.
+///
+/// [`Worlds`]: azalea_world::Worlds
+/// [`WorldName`]: azalea_world::WorldName
+#[derive(Clone, Component)]
+pub struct WorldHolder {
+    /// The slice of the world that this client actually has loaded, based on
+    /// its render distance.
+    pub partial: Arc<RwLock<PartialWorld>>,
+    /// The combined [`PartialWorld`]s of all clients in the same world.
+    ///
+    /// The distinction between this and `partial` is mostly only relevant if
+    /// you're using a shared world (i.e. a swarm). If in doubt, prefer to use
+    /// the shared world.
+    pub shared: Arc<RwLock<World>>,
+}
+#[deprecated = "renamed to `WorldHolder`."]
+pub type InstanceHolder = WorldHolder;
 
 /// The gamemode of a local player. For a non-local player, you can look up the
 /// player in the [`TabList`].
-#[derive(Component, Clone, Debug, Copy)]
+#[derive(Clone, Component, Copy, Debug)]
 pub struct LocalGameMode {
     pub current: GameMode,
     pub previous: Option<GameMode>,
 }
-
-/// A component that contains the abilities the player has, like flying
-/// or instantly breaking blocks. This is only present on local players.
-#[derive(Clone, Debug, Component, Default)]
-pub struct PlayerAbilities {
-    pub invulnerable: bool,
-    pub flying: bool,
-    pub can_fly: bool,
-    /// Whether the player can instantly break blocks and can duplicate blocks
-    /// in their inventory.
-    pub instant_break: bool,
-
-    pub flying_speed: f32,
-    /// Used for the fov
-    pub walking_speed: f32,
-}
-impl From<&ClientboundPlayerAbilities> for PlayerAbilities {
-    fn from(packet: &ClientboundPlayerAbilities) -> Self {
-        Self {
-            invulnerable: packet.flags.invulnerable,
-            flying: packet.flags.flying,
-            can_fly: packet.flags.can_fly,
-            instant_break: packet.flags.instant_break,
-            flying_speed: packet.flying_speed,
-            walking_speed: packet.walking_speed,
+impl From<GameMode> for LocalGameMode {
+    fn from(current: GameMode) -> Self {
+        LocalGameMode {
+            current,
+            previous: None,
         }
     }
 }
 
 /// Level must be 0..=4
-#[derive(Component, Clone, Default, Deref, DerefMut)]
+#[derive(Clone, Component, Default, Deref, DerefMut)]
 pub struct PermissionLevel(pub u8);
 
 /// A component that contains a map of player UUIDs to their information in the
 /// tab list.
 ///
 /// ```
-/// # use azalea_client::TabList;
-/// # fn example(client: &azalea_client::Client) {
-/// let tab_list = client.component::<TabList>();
-/// println!("Online players:");
-/// for (uuid, player_info) in tab_list.iter() {
-///     println!("- {} ({}ms)", player_info.profile.name, player_info.latency);
+/// # use azalea_client::local_player::TabList;
+/// fn example(tab_list: &TabList) {
+///     println!("Online players:");
+///     for (uuid, player_info) in tab_list.iter() {
+///         println!("- {} ({}ms)", player_info.profile.name, player_info.latency);
+///     }
 /// }
-/// # }
-#[derive(Component, Resource, Clone, Debug, Deref, DerefMut, Default)]
+/// ```
+///
+/// For convenience, `TabList` is also a resource in the ECS.
+/// It's set to be the same as the tab list for the last client whose tab list
+/// was updated.
+/// This means you should avoid using `TabList` as a resource unless you know
+/// all of your clients will have the same tab list.
+#[derive(Clone, Component, Debug, Default, Deref, DerefMut, Resource)]
 pub struct TabList(HashMap<Uuid, PlayerInfo>);
 
-#[derive(Component, Clone)]
+#[derive(Clone, Component, Debug)]
 pub struct Hunger {
-    /// The main hunger bar. Goes from 0 to 20.
+    /// The main hunger bar. This is typically in the range `0..=20`.
     pub food: u32,
-    /// The amount of saturation the player has. This isn't shown in normal
-    /// vanilla clients but it's a separate counter that makes it so your hunger
-    /// only starts decreasing when this is 0.
+    /// The amount of saturation the player has.
+    ///
+    /// This isn't displayed in the vanilla Minecraft GUI, but it's used
+    /// internally by the game. It's a decrementing counter, and the player's
+    /// [`Hunger::food`] only starts decreasing when their saturation reaches 0.
     pub saturation: f32,
 }
 
@@ -112,15 +94,28 @@ impl Default for Hunger {
         }
     }
 }
+impl Hunger {
+    /// Returns true if we have enough food level to sprint.
+    ///
+    /// Note that this doesn't consider our gamemode or passenger status.
+    pub fn is_enough_to_sprint(&self) -> bool {
+        // hasEnoughFoodToSprint
+        self.food >= 6
+    }
+}
 
-impl InstanceHolder {
-    /// Create a new `InstanceHolder`.
-    pub fn new(entity: Entity, world: Arc<RwLock<Instance>>) -> Self {
+impl WorldHolder {
+    /// Create a new `WorldHolder` for the given entity.
+    ///
+    /// The partial world will be created for you. The render distance will
+    /// be set to a default value, which you can change by creating a new
+    /// partial world.
+    pub fn new(entity: Entity, shared: Arc<RwLock<World>>) -> Self {
         let client_information = ClientInformation::default();
 
-        InstanceHolder {
-            instance: world,
-            partial_instance: Arc::new(RwLock::new(PartialInstance::new(
+        WorldHolder {
+            shared,
+            partial: Arc::new(RwLock::new(PartialWorld::new(
                 azalea_world::chunk_storage::calculate_chunk_storage_range(
                     client_information.view_distance.into(),
                 ),
@@ -128,29 +123,20 @@ impl InstanceHolder {
             ))),
         }
     }
-}
 
-/// Send the "Death" event for [`LocalEntity`]s that died with no reason.
-pub fn death_event(query: Query<&LocalPlayerEvents, Added<Dead>>) {
-    for local_player_events in &query {
-        local_player_events.send(AzaleaEvent::Death(None)).unwrap();
-    }
-}
+    /// Reset the [`World`] to be a reference to an empty world, but with
+    /// the same registries as the current one.
+    ///
+    /// This is used by Azalea when entering the config state.
+    pub fn reset(&mut self) {
+        let registries = self.shared.read().registries.clone();
 
-#[derive(Error, Debug)]
-pub enum HandlePacketError {
-    #[error("{0}")]
-    Poison(String),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error(transparent)]
-    Other(#[from] Box<dyn std::error::Error + Send + Sync>),
-    #[error("{0}")]
-    Send(#[from] mpsc::error::SendError<AzaleaEvent>),
-}
+        let new_world = World {
+            registries,
+            ..Default::default()
+        };
+        self.shared = Arc::new(RwLock::new(new_world));
 
-impl<T> From<std::sync::PoisonError<T>> for HandlePacketError {
-    fn from(e: std::sync::PoisonError<T>) -> Self {
-        HandlePacketError::Poison(e.to_string())
+        self.partial.write().reset();
     }
 }

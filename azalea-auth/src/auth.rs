@@ -3,13 +3,14 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
+use tokio::time::sleep;
 use tracing::{error, trace};
 use uuid::Uuid;
 
@@ -17,21 +18,24 @@ use crate::cache::{self, CachedAccount, ExpiringValue};
 
 #[derive(Default)]
 pub struct AuthOpts<'a> {
-    /// Whether we should check if the user actually owns the game. This will
-    /// fail if the user has Xbox Game Pass! Note that this isn't really
-    /// necessary, since getting the user profile will check this anyways.
+    /// Whether we should check if the user actually owns the game.
+    ///
+    /// This will fail if the user has Xbox Game Pass. Note that this isn't
+    /// really necessary, since getting the user profile will check this
+    /// anyways.
     pub check_ownership: bool,
-    // /// Whether we should get the Minecraft profile data (i.e. username, uuid,
-    // /// skin, etc) for the player.
-    // pub get_profile: bool,
-    /// The directory to store the cache in. If this is not set, caching is not
-    /// done.
+    /// The directory to store the cache in.
+    ///
+    /// If this is `None`, azalea-auth will not keep its own cache.
     pub cache_file: Option<PathBuf>,
-    /// If you choose to use your own Microsoft authentication instead of using
-    /// Nintendo Switch, just put your client_id here.
+    /// An override for the Microsoft Client ID to authenticate with.
+    ///
+    /// The default client ID is for Nintendo Switch, but you can replace this
+    /// if you'd like authentication to have your own branding.
+    ///
+    /// For more information about this, see <https://minecraft.wiki/w/Microsoft_authentication#Microsoft_OAuth2_flow>.
     pub client_id: Option<&'a str>,
-    /// If you want to use custom scope instead of default one, just put your
-    /// scope here.
+    /// An override for the OAuth2 scope to authenticate with.
     pub scope: Option<&'a str>,
 }
 
@@ -58,25 +62,25 @@ pub enum AuthError {
     GetXboxLiveAuth(#[from] XboxLiveAuthError),
 }
 
-/// Authenticate with Microsoft. If the data isn't cached,
-/// they'll be asked to go to log into Microsoft in a web page.
+/// Authenticate with Microsoft. If the data isn't cached, the user will be
+/// asked to go to log into Microsoft in a web page.
 ///
-/// The email is technically only used as a cache key, so it *could* be
-/// anything. You should just have it be the actual email so it's not confusing
-/// though, and in case the Microsoft API does start providing the real email.
+/// The cache key is an arbitrary string that's used to identify the account in
+/// the future. The account email is often used for this.
 ///
 /// If you want to use your own code to cache or show the auth code to the user
 /// in a different way, use [`get_ms_link_code`], [`get_ms_auth_token`],
 /// [`get_minecraft_token`] and [`get_profile`] instead.
-pub async fn auth(email: &str, opts: AuthOpts<'_>) -> Result<AuthResult, AuthError> {
+pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, AuthError> {
     let cached_account = if let Some(cache_file) = &opts.cache_file {
-        cache::get_account_in_cache(cache_file, email).await
+        cache::get_account_in_cache(cache_file, cache_key).await
     } else {
         None
     };
 
-    if cached_account.is_some() && !cached_account.as_ref().unwrap().mca.is_expired() {
-        let account = cached_account.as_ref().unwrap();
+    if let Some(account) = &cached_account
+        && !account.mca.is_expired()
+    {
         // the minecraft auth data is cached and not expired, so we can just
         // use that instead of doing auth all over again :)
 
@@ -92,7 +96,7 @@ pub async fn auth(email: &str, opts: AuthOpts<'_>) -> Result<AuthResult, AuthErr
         let mut msa = if let Some(account) = cached_account {
             account.msa
         } else {
-            interactive_get_ms_auth_token(&client, email, Some(client_id), Some(scope)).await?
+            interactive_get_ms_auth_token(&client, cache_key, Some(client_id), Some(scope)).await?
         };
         if msa.is_expired() {
             trace!("refreshing Microsoft auth token");
@@ -108,9 +112,13 @@ pub async fn auth(email: &str, opts: AuthOpts<'_>) -> Result<AuthResult, AuthErr
                 Err(e) => {
                     // can't refresh, ask the user to auth again
                     error!("Error refreshing Microsoft auth token: {}", e);
-                    msa =
-                        interactive_get_ms_auth_token(&client, email, Some(client_id), Some(scope))
-                            .await?;
+                    msa = interactive_get_ms_auth_token(
+                        &client,
+                        cache_key,
+                        Some(client_id),
+                        Some(scope),
+                    )
+                    .await?;
                 }
             }
         }
@@ -129,12 +137,12 @@ pub async fn auth(email: &str, opts: AuthOpts<'_>) -> Result<AuthResult, AuthErr
 
         let profile: ProfileResponse = get_profile(&client, &res.minecraft_access_token).await?;
 
-        if let Some(cache_file) = opts.cache_file {
-            if let Err(e) = cache::set_account_in_cache(
+        if let Some(cache_file) = opts.cache_file
+            && let Err(e) = cache::set_account_in_cache(
                 &cache_file,
-                email,
+                cache_key,
                 CachedAccount {
-                    email: email.to_string(),
+                    cache_key: cache_key.to_owned(),
                     mca: res.mca,
                     msa,
                     xbl: res.xbl,
@@ -142,9 +150,8 @@ pub async fn auth(email: &str, opts: AuthOpts<'_>) -> Result<AuthResult, AuthErr
                 },
             )
             .await
-            {
-                error!("{}", e);
-            }
+        {
+            error!("{}", e);
         }
 
         Ok(AuthResult {
@@ -217,8 +224,7 @@ pub struct DeviceCodeResponse {
     pub interval: u64,
 }
 
-#[allow(unused)]
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AccessTokenResponse {
     pub token_type: String,
     pub expires_in: u64,
@@ -228,7 +234,6 @@ pub struct AccessTokenResponse {
     pub user_id: String,
 }
 
-#[allow(unused)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct XboxLiveAuthResponse {
@@ -259,13 +264,12 @@ pub enum XboxXstsResponse {
 }
 
 /// Just the important data
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct XboxLiveAuth {
     pub token: String,
     pub user_hash: String,
 }
 
-#[allow(unused)]
 #[derive(Debug, Deserialize, Serialize)]
 pub struct MinecraftAuthResponse {
     pub username: String,
@@ -283,14 +287,13 @@ pub struct GameOwnershipResponse {
     pub key_id: String,
 }
 
-#[allow(unused)]
 #[derive(Debug, Deserialize)]
 pub struct GameOwnershipItem {
     pub name: String,
     pub signature: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProfileResponse {
     pub id: Uuid,
     pub name: String,
@@ -348,7 +351,7 @@ pub async fn get_ms_link_code(
 
     Ok(client
         .post("https://login.live.com/oauth20_connect.srf")
-        .form(&vec![
+        .form(&[
             ("scope", scope),
             ("client_id", client_id),
             ("response_type", "device_code"),
@@ -359,8 +362,10 @@ pub async fn get_ms_link_code(
         .await?)
 }
 
-/// Wait until the user logged into Microsoft with the given code. You get the
-/// device code response needed for this function from [`get_ms_link_code`].
+/// Wait until the user logged into Microsoft with the given code.
+///
+/// You get the device code response needed for this function from
+/// [`get_ms_link_code`].
 ///
 /// You should pass the response from this to [`get_minecraft_token`].
 pub async fn get_ms_auth_token(
@@ -374,17 +379,17 @@ pub async fn get_ms_auth_token(
         CLIENT_ID
     };
 
-    let login_expires_at = Instant::now() + std::time::Duration::from_secs(res.expires_in);
+    let login_expires_at = Instant::now() + Duration::from_secs(res.expires_in);
 
     while Instant::now() < login_expires_at {
-        tokio::time::sleep(std::time::Duration::from_secs(res.interval)).await;
+        sleep(Duration::from_secs(res.interval)).await;
 
         trace!("Polling to check if user has logged in...");
-        if let Ok(access_token_response) = client
+        let res = client
             .post(format!(
                 "https://login.live.com/oauth20_token.srf?client_id={client_id}"
             ))
-            .form(&vec![
+            .form(&[
                 ("client_id", client_id),
                 ("device_code", &res.device_code),
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
@@ -392,11 +397,11 @@ pub async fn get_ms_auth_token(
             .send()
             .await?
             .json::<AccessTokenResponse>()
-            .await
-        {
+            .await;
+        if let Ok(access_token_response) = res {
             trace!("access_token_response: {:?}", access_token_response);
-            let expires_at = SystemTime::now()
-                + std::time::Duration::from_secs(access_token_response.expires_in);
+            let expires_at =
+                SystemTime::now() + Duration::from_secs(access_token_response.expires_in);
             return Ok(ExpiringValue {
                 data: access_token_response,
                 expires_at: expires_at
@@ -410,20 +415,22 @@ pub async fn get_ms_auth_token(
     Err(GetMicrosoftAuthTokenError::Timeout)
 }
 
-/// Asks the user to go to a webpage and log in with Microsoft. If you need to
-/// access the code, then use [`get_ms_link_code`] and then
+/// Asks the user to go to a webpage and log in with Microsoft.
+///
+/// If you need to access the code, then use [`get_ms_link_code`] and then
 /// [`get_ms_auth_token`] instead.
 pub async fn interactive_get_ms_auth_token(
     client: &reqwest::Client,
-    email: &str,
+    cache_key: &str,
     client_id: Option<&str>,
     scope: Option<&str>,
 ) -> Result<ExpiringValue<AccessTokenResponse>, GetMicrosoftAuthTokenError> {
     let res = get_ms_link_code(client, client_id, scope).await?;
     trace!("Device code response: {:?}", res);
+    let verification_uri = &res.verification_uri;
+    let user_code = &res.user_code;
     println!(
-        "Go to \x1b[1m{}\x1b[m and enter the code \x1b[1m{}\x1b[m for \x1b[1m{}\x1b[m",
-        res.verification_uri, res.user_code, email
+        "Go to \x1b[1m{verification_uri}?otc={user_code}\x1b[m and log in for \x1b[1m{cache_key}\x1b[m",
     );
 
     get_ms_auth_token(client, res, client_id).await
@@ -448,7 +455,7 @@ pub async fn refresh_ms_auth_token(
 
     let access_token_response_text = client
         .post("https://login.live.com/oauth20_token.srf")
-        .form(&vec![
+        .form(&[
             ("scope", scope),
             ("client_id", client_id),
             ("grant_type", "refresh_token"),
@@ -461,8 +468,7 @@ pub async fn refresh_ms_auth_token(
     let access_token_response: AccessTokenResponse =
         serde_json::from_str(&access_token_response_text)?;
 
-    let expires_at =
-        SystemTime::now() + std::time::Duration::from_secs(access_token_response.expires_in);
+    let expires_at = SystemTime::now() + Duration::from_secs(access_token_response.expires_in);
     Ok(ExpiringValue {
         data: access_token_response,
         expires_at: expires_at
@@ -564,7 +570,7 @@ async fn obtain_xsts_for_minecraft(
         .json(&json!({
             "Properties": {
                 "SandboxId": "RETAIL",
-                "UserTokens": [xbl_auth_token.to_string()]
+                "UserTokens": [xbl_auth_token.to_owned()]
             },
             "RelyingParty": "rp://api.minecraftservices.com/",
             "TokenType": "JWT"
@@ -608,7 +614,7 @@ async fn auth_with_minecraft(
         .await?;
     trace!("{:?}", res);
 
-    let expires_at = SystemTime::now() + std::time::Duration::from_secs(res.expires_in);
+    let expires_at = SystemTime::now() + Duration::from_secs(res.expires_in);
     Ok(ExpiringValue {
         data: res,
         // to seconds since epoch

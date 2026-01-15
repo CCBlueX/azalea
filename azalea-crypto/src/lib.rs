@@ -1,19 +1,36 @@
 #![doc = include_str!("../README.md")]
 
-mod signing;
+pub mod offline;
+#[cfg(feature = "signing")]
+pub mod signing;
 
-use aes::cipher::inout::InOutBuf;
 use aes::{
-    cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit},
     Aes128,
+    cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, inout::InOutBuf},
 };
-use rand::{rngs::OsRng, RngCore};
+use rand::{TryRngCore, rngs::SysRng};
 use sha1::{Digest, Sha1};
-pub use signing::*;
+
+#[cfg(feature = "signing")]
+#[doc(hidden)]
+#[deprecated = "moved to `signing::MessageSignature`."]
+pub type MessageSignature = signing::MessageSignature;
+
+#[cfg(feature = "signing")]
+#[doc(hidden)]
+#[deprecated = "moved to `signing::SignChatMessageOptions`."]
+pub type SignChatMessageOptions = signing::SignChatMessageOptions;
+
+#[cfg(feature = "signing")]
+#[doc(hidden)]
+#[deprecated = "moved to `signing::make_salt`."]
+pub fn make_salt() -> u64 {
+    signing::make_salt()
+}
 
 fn generate_secret_key() -> [u8; 16] {
     let mut key = [0u8; 16];
-    OsRng.fill_bytes(&mut key);
+    SysRng.try_fill_bytes(&mut key).unwrap();
     key
 }
 

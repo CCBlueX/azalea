@@ -1,29 +1,33 @@
-use std::collections::HashMap;
-use std::io::Cursor;
+use std::{
+    collections::HashMap,
+    io::{self, Cursor, Write},
+};
 
 use azalea_buf::AzBuf;
 use azalea_chat::FormattedText;
-use azalea_core::resource_location::ResourceLocation;
 use azalea_inventory::ItemStack;
 use azalea_protocol_macros::ClientboundGamePacket;
+use azalea_registry::identifier::Identifier;
+use indexmap::IndexMap;
 
-#[derive(Clone, Debug, AzBuf, ClientboundGamePacket)]
+#[derive(AzBuf, ClientboundGamePacket, Clone, Debug, PartialEq)]
 pub struct ClientboundUpdateAdvancements {
     pub reset: bool,
     pub added: Vec<AdvancementHolder>,
-    pub removed: Vec<ResourceLocation>,
-    pub progress: HashMap<ResourceLocation, AdvancementProgress>,
+    pub removed: Vec<Identifier>,
+    pub progress: IndexMap<Identifier, AdvancementProgress>,
+    pub show_advancements: bool,
 }
 
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug, PartialEq)]
 pub struct Advancement {
-    pub parent_id: Option<ResourceLocation>,
-    pub display: Option<DisplayInfo>,
+    pub parent_id: Option<Identifier>,
+    pub display: Option<Box<DisplayInfo>>,
     pub requirements: Vec<Vec<String>>,
     pub sends_telemetry_event: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DisplayInfo {
     pub title: FormattedText,
     pub description: FormattedText,
@@ -31,13 +35,43 @@ pub struct DisplayInfo {
     pub frame: FrameType,
     pub show_toast: bool,
     pub hidden: bool,
-    pub background: Option<ResourceLocation>,
+    pub background: Option<Identifier>,
     pub x: f32,
     pub y: f32,
 }
 
-impl azalea_buf::AzaleaWrite for DisplayInfo {
-    fn azalea_write(&self, buf: &mut impl std::io::Write) -> Result<(), std::io::Error> {
+impl AzBuf for DisplayInfo {
+    fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, azalea_buf::BufReadError> {
+        let title = AzBuf::azalea_read(buf)?;
+        let description = AzBuf::azalea_read(buf)?;
+        let icon = AzBuf::azalea_read(buf)?;
+        let frame = AzBuf::azalea_read(buf)?;
+
+        let data = u32::azalea_read(buf)?;
+        let has_background = (data & 0b1) != 0;
+        let show_toast = (data & 0b10) != 0;
+        let hidden = (data & 0b100) != 0;
+
+        let background = if has_background {
+            Some(Identifier::azalea_read(buf)?)
+        } else {
+            None
+        };
+        let x = AzBuf::azalea_read(buf)?;
+        let y = AzBuf::azalea_read(buf)?;
+        Ok(DisplayInfo {
+            title,
+            description,
+            icon,
+            frame,
+            show_toast,
+            hidden,
+            background,
+            x,
+            y,
+        })
+    }
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         self.title.azalea_write(buf)?;
         self.description.azalea_write(buf)?;
         self.icon.azalea_write(buf)?;
@@ -63,40 +97,8 @@ impl azalea_buf::AzaleaWrite for DisplayInfo {
         Ok(())
     }
 }
-impl azalea_buf::AzaleaRead for DisplayInfo {
-    fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, azalea_buf::BufReadError> {
-        let title = azalea_buf::AzaleaRead::azalea_read(buf)?;
-        let description = azalea_buf::AzaleaRead::azalea_read(buf)?;
-        let icon = azalea_buf::AzaleaRead::azalea_read(buf)?;
-        let frame = azalea_buf::AzaleaRead::azalea_read(buf)?;
 
-        let data = u32::azalea_read(buf)?;
-        let has_background = (data & 0b1) != 0;
-        let show_toast = (data & 0b10) != 0;
-        let hidden = (data & 0b100) != 0;
-
-        let background = if has_background {
-            Some(ResourceLocation::azalea_read(buf)?)
-        } else {
-            None
-        };
-        let x = azalea_buf::AzaleaRead::azalea_read(buf)?;
-        let y = azalea_buf::AzaleaRead::azalea_read(buf)?;
-        Ok(DisplayInfo {
-            title,
-            description,
-            icon,
-            frame,
-            show_toast,
-            hidden,
-            background,
-            x,
-            y,
-        })
-    }
-}
-
-#[derive(Clone, Debug, Copy, AzBuf)]
+#[derive(AzBuf, Clone, Copy, Debug, PartialEq)]
 pub enum FrameType {
     Task = 0,
     Challenge = 1,
@@ -105,20 +107,20 @@ pub enum FrameType {
 
 pub type AdvancementProgress = HashMap<String, CriterionProgress>;
 
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug, PartialEq)]
 pub struct CriterionProgress {
     pub date: Option<u64>,
 }
 
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug, PartialEq)]
 pub struct AdvancementHolder {
-    pub id: ResourceLocation,
+    pub id: Identifier,
     pub value: Advancement,
 }
 
 #[cfg(test)]
 mod tests {
-    use azalea_buf::{AzaleaRead, AzaleaWrite};
+    use azalea_buf::AzBuf;
 
     use super::*;
 
@@ -127,12 +129,12 @@ mod tests {
         let packet = ClientboundUpdateAdvancements {
             reset: true,
             added: [AdvancementHolder {
-                id: ResourceLocation::new("minecraft:test"),
+                id: Identifier::new("minecraft:test"),
                 value: Advancement {
                     parent_id: None,
-                    display: Some(DisplayInfo {
-                        title: FormattedText::from("title".to_string()),
-                        description: FormattedText::from("description".to_string()),
+                    display: Some(Box::new(DisplayInfo {
+                        title: FormattedText::from("title".to_owned()),
+                        description: FormattedText::from("description".to_owned()),
                         icon: ItemStack::Empty,
                         frame: FrameType::Task,
                         show_toast: true,
@@ -140,18 +142,18 @@ mod tests {
                         background: None,
                         x: 0.0,
                         y: 0.0,
-                    }),
+                    })),
                     requirements: Vec::new(),
                     sends_telemetry_event: false,
                 },
             }]
             .into_iter()
             .collect(),
-            removed: vec![ResourceLocation::new("minecraft:test2")],
+            removed: vec![Identifier::new("minecraft:test2")],
             progress: [(
-                ResourceLocation::new("minecraft:test3"),
+                Identifier::new("minecraft:test3"),
                 [(
-                    "minecraft:test4".to_string(),
+                    "minecraft:test4".to_owned(),
                     CriterionProgress {
                         date: Some(123456789),
                     },
@@ -161,6 +163,7 @@ mod tests {
             )]
             .into_iter()
             .collect(),
+            show_advancements: false,
         };
 
         let mut data = Vec::new();
@@ -175,7 +178,7 @@ mod tests {
             .added
             .into_iter()
             .find_map(|a| {
-                if a.id == ResourceLocation::new("minecraft:test") {
+                if a.id == Identifier::new("minecraft:test") {
                     Some(a.value)
                 } else {
                     None
@@ -187,7 +190,7 @@ mod tests {
             .added
             .into_iter()
             .find_map(|a| {
-                if a.id == ResourceLocation::new("minecraft:test") {
+                if a.id == Identifier::new("minecraft:test") {
                     Some(a.value)
                 } else {
                     None

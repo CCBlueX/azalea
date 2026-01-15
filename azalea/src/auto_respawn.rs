@@ -1,6 +1,6 @@
 use azalea_client::{
-    packet_handling::{death_event_on_0_health, game::DeathEvent},
-    respawn::{perform_respawn, PerformRespawnEvent},
+    packet::{death_event_on_0_health, game::DeathEvent},
+    respawn::{PerformRespawnEvent, perform_respawn},
 };
 use bevy_app::Update;
 use bevy_ecs::prelude::*;
@@ -22,11 +22,11 @@ impl Plugin for AutoRespawnPlugin {
 }
 
 fn auto_respawn(
-    mut events: EventReader<DeathEvent>,
-    mut perform_respawn_events: EventWriter<PerformRespawnEvent>,
+    mut events: MessageReader<DeathEvent>,
+    mut perform_respawn_events: MessageWriter<PerformRespawnEvent>,
 ) {
     for event in events.read() {
-        perform_respawn_events.send(PerformRespawnEvent {
+        perform_respawn_events.write(PerformRespawnEvent {
             entity: event.entity,
         });
     }

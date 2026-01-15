@@ -1,40 +1,50 @@
-use std::{f64::consts::PI, sync::LazyLock};
+use std::{
+    f64::consts::PI,
+    ops::{Add, Div, Sub},
+    sync::LazyLock,
+};
 
-pub const EPSILON: f64 = 1.0E-7;
+pub const EPSILON: f64 = 1.0e-7;
 
-pub static SIN: LazyLock<[f32; 65536]> = LazyLock::new(|| {
-    let mut sin = [0.0; 65536];
-    for (i, item) in sin.iter_mut().enumerate() {
-        *item = f64::sin((i as f64) * PI * 2.0 / 65536.0) as f32;
-    }
-    sin
+// has to be boxed to avoid a stack overflow on windows when run in debug mode
+pub static SIN: LazyLock<Box<[f32; 65536]>> = LazyLock::new(|| {
+    (0..65536)
+        .map(|i| f64::sin((i as f64) * PI * 2. / 65536.) as f32)
+        .collect::<Box<[f32]>>()
+        .try_into()
+        .unwrap()
 });
 
 /// A sine function that uses a lookup table.
 pub fn sin(x: f32) -> f32 {
     let x = x * 10430.378;
-    let x = x as i32 as usize & 65535;
+    let x = x as i32 as usize & 0xFFFF;
     SIN[x]
 }
 
 /// A cosine function that uses a lookup table.
 pub fn cos(x: f32) -> f32 {
-    let x = x * 10430.378 + 16384.0;
-    let x = x as i32 as usize & 65535;
+    let x = x * 10430.378 + 16384.;
+    let x = x as i32 as usize & 0xFFFF;
     SIN[x]
 }
 
-// TODO: make this generic
-pub fn binary_search(mut min: i32, max: i32, predicate: &dyn Fn(i32) -> bool) -> i32 {
+pub fn binary_search<
+    T: Ord + PartialOrd + Add<Output = T> + Sub<Output = T> + Div<Output = T> + From<u8> + Copy,
+>(
+    mut min: T,
+    max: T,
+    predicate: impl Fn(T) -> bool,
+) -> T {
     let mut diff = max - min;
-    while diff > 0 {
-        let diff_mid = diff / 2;
+    while diff > T::from(0) {
+        let diff_mid = diff / T::from(2);
         let mid = min + diff_mid;
         if predicate(mid) {
             diff = diff_mid;
         } else {
-            min = mid + 1;
-            diff -= diff_mid + 1;
+            min = mid + T::from(1);
+            diff = diff - (diff_mid + T::from(1));
         }
     }
 
@@ -59,7 +69,7 @@ pub fn lerp<T: num_traits::Float>(amount: T, a: T, b: T) -> T {
 }
 
 pub fn ceil_log2(x: u32) -> u32 {
-    u32::BITS - x.leading_zeros()
+    u32::BITS - x.saturating_sub(1).leading_zeros()
 }
 
 pub fn fract(x: f64) -> f64 {
@@ -75,6 +85,26 @@ pub fn to_radians(degrees: f64) -> f64 {
 }
 pub fn to_degrees(radians: f64) -> f64 {
     radians * 57.29577951308232
+}
+
+/// Returns either -1, 0, or 1, depending on whether the number is negative,
+/// zero, or positive.
+///
+/// This function exists because f64::signum doesn't check for 0.
+pub fn sign(num: f64) -> f64 {
+    if num == 0. { 0. } else { num.signum() }
+}
+pub fn sign_as_int(num: f64) -> i32 {
+    if num == 0. { 0 } else { num.signum() as i32 }
+}
+
+pub fn ceil_long(x: f64) -> i64 {
+    let x_i64 = x as i64;
+    if x > x_i64 as f64 { x_i64 + 1 } else { x_i64 }
+}
+
+pub fn equal(a: f64, b: f64) -> bool {
+    (b - a).abs() < 1.0e-5
 }
 
 #[cfg(test)]

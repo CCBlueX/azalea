@@ -2,7 +2,7 @@ use azalea_buf::AzBuf;
 use azalea_inventory::ItemStack;
 use azalea_protocol_macros::ClientboundGamePacket;
 
-#[derive(Clone, Debug, AzBuf, ClientboundGamePacket)]
+#[derive(AzBuf, ClientboundGamePacket, Clone, Debug, PartialEq)]
 pub struct ClientboundContainerSetContent {
     #[var]
     pub container_id: i32,
@@ -16,8 +16,9 @@ pub struct ClientboundContainerSetContent {
 mod tests {
     use std::io::Cursor;
 
+    use azalea_buf::AzBuf;
+
     use super::ClientboundContainerSetContent;
-    use crate::packets::ProtocolPacket;
 
     #[test]
     fn test_read_write_container_set_content() {
@@ -27,8 +28,8 @@ mod tests {
             0, 0, 0, 0, 0, 0, 0, 1, 196, 6, 0, 0, 0,
         ];
         let mut buf = Cursor::new(contents.as_slice());
-        let packet = ClientboundContainerSetContent::read(&mut buf).unwrap();
-        println!("{:?}", packet);
+        let packet = ClientboundContainerSetContent::azalea_read(&mut buf).unwrap();
+        println!("{packet:?}");
 
         assert_eq!(buf.position(), contents.len() as u64);
 

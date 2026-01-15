@@ -1,10 +1,9 @@
-use azalea_buf::AzBuf;
-use azalea_buf::UnsizedByteArray;
-use azalea_core::resource_location::ResourceLocation;
+use azalea_buf::{AzBuf, UnsizedByteArray};
+use azalea_registry::identifier::Identifier;
 use azalea_protocol_macros::ClientboundConfigPacket;
 
-#[derive(Clone, Debug, AzBuf, ClientboundConfigPacket)]
+#[derive(AzBuf, ClientboundConfigPacket, Clone, Debug, PartialEq)]
 pub struct ClientboundCustomPayload {
-    pub identifier: ResourceLocation,
+    pub identifier: Identifier,
     pub data: UnsizedByteArray,
 }

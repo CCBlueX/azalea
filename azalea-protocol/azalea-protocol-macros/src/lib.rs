@@ -1,33 +1,36 @@
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{
-    bracketed,
+    DeriveInput, Ident, Token, bracketed,
     parse::{Parse, ParseStream, Result},
-    parse_macro_input, DeriveInput, Ident, Token,
+    parse_macro_input,
 };
 
 fn as_packet_derive(input: TokenStream, state: proc_macro2::TokenStream) -> TokenStream {
     let DeriveInput { ident, data, .. } = parse_macro_input!(input);
 
+    // technically it would still work with enums and non-named structs but for
+    // consistency in the api it's nicer if they are all just structs, which is why
+    // we enforce this here
     let syn::Data::Struct(syn::DataStruct { fields, .. }) = &data else {
         panic!("#[derive(*Packet)] can only be used on structs")
     };
-
     let (syn::Fields::Named(_) | syn::Fields::Unit) = fields else {
         panic!("#[derive(*Packet)] can only be used on structs with named fields")
     };
+
     let variant_name = variant_name_from(&ident);
 
     let contents = quote! {
         impl #ident {
-            pub fn write(&self, buf: &mut impl std::io::Write) -> Result<(), std::io::Error> {
-                azalea_buf::AzaleaWrite::azalea_write(self, buf)
+            pub fn write(&self, buf: &mut impl std::io::Write) -> std::io::Result<()> {
+                azalea_buf::AzBuf::azalea_write(self, buf)
             }
 
             pub fn read(
                 buf: &mut std::io::Cursor<&[u8]>,
             ) -> Result<#state, azalea_buf::BufReadError> {
-                use azalea_buf::AzaleaRead;
+                use azalea_buf::AzBuf;
                 Ok(crate::packets::Packet::into_variant(Self::azalea_read(buf)?))
             }
 
@@ -196,6 +199,8 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
     let mut serverbound_enum_contents = quote!();
     let mut clientbound_id_match_contents = quote!();
     let mut serverbound_id_match_contents = quote!();
+    let mut clientbound_name_match_contents = quote!();
+    let mut serverbound_name_match_contents = quote!();
     let mut clientbound_write_match_contents = quote!();
     let mut serverbound_write_match_contents = quote!();
     let mut clientbound_read_match_contents = quote!();
@@ -218,7 +223,10 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
             #variant_name(#module_name::#struct_name),
         });
         clientbound_id_match_contents.extend(quote! {
-            #clientbound_state_name::#variant_name(_packet) => #id,
+            #clientbound_state_name::#variant_name(..) => #id,
+        });
+        clientbound_name_match_contents.extend(quote! {
+            #clientbound_state_name::#variant_name(..) => #packet_name_litstr,
         });
         clientbound_write_match_contents.extend(quote! {
             #clientbound_state_name::#variant_name(packet) => packet.write(buf),
@@ -267,7 +275,10 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
             #variant_name(#module_name::#struct_name),
         });
         serverbound_id_match_contents.extend(quote! {
-            #serverbound_state_name::#variant_name(_packet) => #id,
+            #serverbound_state_name::#variant_name(..) => #id,
+        });
+        serverbound_name_match_contents.extend(quote! {
+            #serverbound_state_name::#variant_name(..) => #packet_name_litstr,
         });
         serverbound_write_match_contents.extend(quote! {
             #serverbound_state_name::#variant_name(packet) => packet.write(buf),
@@ -297,12 +308,18 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
         serverbound_id_match_contents.extend(quote! {
             _ => unreachable!("This enum is empty and can't exist.")
         });
+        serverbound_name_match_contents.extend(quote! {
+            _ => unreachable!("This enum is empty and can't exist.")
+        });
         serverbound_write_match_contents.extend(quote! {
             _ => unreachable!("This enum is empty and can't exist.")
         });
     }
     if !has_clientbound_packets {
         clientbound_id_match_contents.extend(quote! {
+            _ => unreachable!("This enum is empty and can't exist.")
+        });
+        clientbound_name_match_contents.extend(quote! {
             _ => unreachable!("This enum is empty and can't exist.")
         });
         clientbound_write_match_contents.extend(quote! {
@@ -313,14 +330,14 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
     let mut contents = quote! {
         #mod_and_use_statements_contents
 
-        #[derive(Clone, Debug)]
+        #[derive(Clone, Debug, PartialEq)]
         pub enum #clientbound_state_name
         where
             Self: Sized,
         {
             #clientbound_enum_contents
         }
-        #[derive(Clone, Debug)]
+        #[derive(Clone, Debug, PartialEq)]
         pub enum #serverbound_state_name
         where
         Self: Sized,
@@ -338,13 +355,19 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
                 }
             }
 
-            fn write(&self, buf: &mut impl std::io::Write) -> Result<(), std::io::Error> {
+            fn name(&self) -> &'static str {
+                match self {
+                    #serverbound_name_match_contents
+                }
+            }
+
+            fn write(&self, buf: &mut impl std::io::Write) -> std::io::Result<()> {
                 match self {
                     #serverbound_write_match_contents
                 }
             }
 
-            /// Read a packet by its id, ConnectionProtocol, and flow
+            /// Read a packet by its ID, `ConnectionProtocol`, and flow.
             fn read(
                 id: u32,
                 buf: &mut std::io::Cursor<&[u8]>,
@@ -376,13 +399,19 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
                 }
             }
 
-            fn write(&self, buf: &mut impl std::io::Write) -> Result<(), std::io::Error> {
+            fn name(&self) -> &'static str {
+                match self {
+                    #clientbound_name_match_contents
+                }
+            }
+
+            fn write(&self, buf: &mut impl std::io::Write) -> std::io::Result<()> {
                 match self {
                     #clientbound_write_match_contents
                 }
             }
 
-            /// Read a packet by its id, ConnectionProtocol, and flow
+            /// Read a packet by its ID, `ConnectionProtocol`, and flow.
             fn read(
                 id: u32,
                 buf: &mut std::io::Cursor<&[u8]>,
@@ -394,6 +423,13 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
                     #clientbound_read_match_contents
                     _ => return Err(Box::new(crate::read::ReadPacketError::UnknownPacketId { state_name: #state_name_litstr.to_string(), id })),
                 })
+            }
+        }
+
+        impl crate::packets::Packet<#clientbound_state_name> for #clientbound_state_name {
+            /// No-op, exists so you can pass a packet enum when a Packet<> is expected.
+            fn into_variant(self) -> #clientbound_state_name {
+                self
             }
         }
     });

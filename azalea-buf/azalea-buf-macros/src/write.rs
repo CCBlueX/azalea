@@ -1,43 +1,8 @@
 use proc_macro2::Span;
-use quote::{quote, ToTokens};
-use syn::{punctuated::Punctuated, token::Comma, Data, Field, FieldsNamed, Ident};
+use quote::{ToTokens, quote};
+use syn::{Data, Field, FieldsNamed, Ident, punctuated::Punctuated, token::Comma};
 
-fn write_named_fields(
-    named: &Punctuated<Field, Comma>,
-    ident_name: Option<&Ident>,
-) -> proc_macro2::TokenStream {
-    let write_fields = named.iter().map(|f| {
-        let field_name = &f.ident;
-        let field_type = &f.ty;
-        let ident_dot_field = match ident_name {
-            Some(ident) => quote! { &#ident.#field_name },
-            None => quote! { #field_name },
-        };
-        // do a different buf.write_* for each field depending on the type
-        // if it's a string, use buf.write_string
-        match field_type {
-            syn::Type::Path(_) | syn::Type::Array(_) => {
-                if f.attrs.iter().any(|attr| attr.path().is_ident("var")) {
-                    quote! {
-                        azalea_buf::AzaleaWriteVar::azalea_write_var(#ident_dot_field, buf)?;
-                    }
-                } else {
-                    quote! {
-                        azalea_buf::AzaleaWrite::azalea_write(#ident_dot_field, buf)?;
-                    }
-                }
-            }
-            _ => panic!(
-                "Error writing field {}: {}",
-                field_name.clone().unwrap(),
-                field_type.to_token_stream()
-            ),
-        }
-    });
-    quote! { #(#write_fields)* }
-}
-
-pub fn create_impl_azaleawrite(ident: &Ident, data: &Data) -> proc_macro2::TokenStream {
+pub fn create_fn_azalea_write(data: &Data) -> proc_macro2::TokenStream {
     match data {
         syn::Data::Struct(syn::DataStruct { fields, .. }) => match fields {
             syn::Fields::Named(FieldsNamed { named, .. }) => {
@@ -45,25 +10,28 @@ pub fn create_impl_azaleawrite(ident: &Ident, data: &Data) -> proc_macro2::Token
                     write_named_fields(named, Some(&Ident::new("self", Span::call_site())));
 
                 quote! {
-                    impl azalea_buf::AzaleaWrite for #ident {
-                        fn azalea_write(&self, buf: &mut impl std::io::Write) -> Result<(), std::io::Error> {
-                            #write_fields
-                            Ok(())
-                        }
+                    fn azalea_write(&self, buf: &mut impl std::io::Write) -> std::result::Result<(), std::io::Error> {
+                        #write_fields
+                        Ok(())
                     }
                 }
             }
             syn::Fields::Unit => {
                 quote! {
-                    impl azalea_buf::AzaleaWrite for #ident {
-                        fn azalea_write(&self, buf: &mut impl std::io::Write) -> Result<(), std::io::Error> {
-                            Ok(())
-                        }
+                    fn azalea_write(&self, buf: &mut impl std::io::Write) -> std::result::Result<(), std::io::Error> {
+                        Ok(())
                     }
                 }
             }
-            _ => {
-                panic!("#[derive(AzBuf)] can only be used on structs with named fields")
+            syn::Fields::Unnamed(fields) => {
+                let write_fields = write_unnamed_fields(&fields.unnamed);
+
+                quote! {
+                    fn azalea_write(&self, buf: &mut impl std::io::Write) -> std::result::Result<(), std::io::Error> {
+                        #write_fields
+                        Ok(())
+                    }
+                }
             }
         },
         syn::Data::Enum(syn::DataEnum { variants, .. }) => {
@@ -103,7 +71,7 @@ pub fn create_impl_azaleawrite(ident: &Ident, data: &Data) -> proc_macro2::Token
 
                 // the variant number that we're going to write
                 let write_the_variant = quote! {
-                    azalea_buf::AzaleaWriteVar::azalea_write_var(&#variant_discrim, buf)?;
+                    azalea_buf::AzBufVar::azalea_write_var(&#variant_discrim, buf)?;
                 };
                 match &variant.fields {
                     syn::Fields::Named(f) => {
@@ -145,11 +113,11 @@ pub fn create_impl_azaleawrite(ident: &Ident, data: &Data) -> proc_macro2::Token
                             params_code.extend(quote! { #param_ident, });
                             if f.attrs.iter().any(|attr| attr.path().is_ident("var")) {
                                 writers_code.extend(quote! {
-                                    azalea_buf::AzaleaWriteVar::azalea_write_var(#param_ident, buf)?;
+                                    azalea_buf::AzBufVar::azalea_write_var(#param_ident, buf)?;
                                 });
                             } else {
                                 writers_code.extend(quote! {
-                                    azalea_buf::AzaleaWrite::azalea_write(#param_ident, buf)?;
+                                    azalea_buf::AzBuf::azalea_write(#param_ident, buf)?;
                                 });
                             }
                         }
@@ -161,7 +129,7 @@ pub fn create_impl_azaleawrite(ident: &Ident, data: &Data) -> proc_macro2::Token
                         });
                         match_arms_without_id.extend(quote! {
                             Self::#variant_name(data) => {
-                                azalea_buf::AzaleaWrite::azalea_write(data, buf)?;
+                                azalea_buf::AzBuf::azalea_write(data, buf)?;
                             }
                         });
                     }
@@ -169,34 +137,75 @@ pub fn create_impl_azaleawrite(ident: &Ident, data: &Data) -> proc_macro2::Token
             }
             if is_data_enum {
                 quote! {
-                    impl azalea_buf::AzaleaWrite for #ident {
-                        fn azalea_write(&self, buf: &mut impl std::io::Write) -> Result<(), std::io::Error> {
-                            match self {
-                                #match_arms
-                            }
-                            Ok(())
+                    fn azalea_write(&self, buf: &mut impl std::io::Write) -> std::result::Result<(), std::io::Error> {
+                        match self {
+                            #match_arms
                         }
-                    }
-                    impl #ident {
-                        pub fn write_without_id(&self, buf: &mut impl std::io::Write) -> Result<(), std::io::Error> {
-                            match self {
-                                #match_arms_without_id
-                            }
-                            Ok(())
-                        }
+                        Ok(())
                     }
                 }
             } else {
                 // optimization: if it doesn't have data we can just do `as u32`
                 quote! {
-                    impl azalea_buf::AzaleaWrite for #ident {
-                        fn azalea_write(&self, buf: &mut impl std::io::Write) -> Result<(), std::io::Error> {
-                            azalea_buf::AzaleaWriteVar::azalea_write_var(&(*self as u32), buf)
-                        }
+                    fn azalea_write(&self, buf: &mut impl std::io::Write) -> std::result::Result<(), std::io::Error> {
+                        azalea_buf::AzBufVar::azalea_write_var(&(*self as u32), buf)
                     }
                 }
             }
         }
         _ => panic!("#[derive(AzBuf)] can only be used on structs"),
+    }
+}
+
+fn write_named_fields(
+    named: &Punctuated<Field, Comma>,
+    ident_name: Option<&Ident>,
+) -> proc_macro2::TokenStream {
+    let write_fields = named.iter().map(|f| {
+        let field_name = &f.ident;
+        let ident_dot_field = match ident_name {
+            Some(ident) => quote! { &#ident.#field_name },
+            None => quote! { #field_name },
+        };
+
+        make_write_call(f, ident_dot_field)
+    });
+    quote! { #(#write_fields)* }
+}
+
+fn write_unnamed_fields(named: &Punctuated<Field, Comma>) -> proc_macro2::TokenStream {
+    let write_fields = named.iter().enumerate().map(|(i, f)| {
+        let i_literal = syn::Index::from(i);
+        let ident_dot_field = quote! { &self.#i_literal };
+
+        make_write_call(f, ident_dot_field)
+    });
+    quote! { #(#write_fields)* }
+}
+
+fn make_write_call(
+    f: &Field,
+    ident_dot_field: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let field_type = &f.ty;
+    // do a different buf.write_* for each field depending on the type
+    // if it's a string, use buf.write_string
+    match field_type {
+        syn::Type::Path(_) | syn::Type::Array(_) => {
+            if f.attrs.iter().any(|attr| attr.path().is_ident("var")) {
+                quote! {
+                    azalea_buf::AzBufVar::azalea_write_var(#ident_dot_field, buf)?;
+                }
+            } else {
+                quote! {
+                    azalea_buf::AzBuf::azalea_write(#ident_dot_field, buf)?;
+                }
+            }
+        }
+        _ => panic!(
+            "Error writing field {:?}: {}",
+            f.ident,
+            field_type.to_token_stream()
+        ),
     }
 }

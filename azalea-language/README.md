@@ -1,6 +1,6 @@
-# Azalea Language
+# `azalea-language`
 
-Translate Minecraft strings from their id.
+Translate Minecraft strings from their IDs.
 
 # Examples
 

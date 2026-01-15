@@ -13,34 +13,27 @@
 //!
 //! - `--owner` or `-O`: The username of the player who owns the bot. The bot
 //!   will ignore commands from other players.
-//! - `--name` or `-N`: The username or email of the bot.
-//! - `--address` or `-A`: The address of the server to join.
+//! - `--account` or `-A`: The username or email of the bot.
+//! - `--server` or `-S`: The address of the server to join.
 //! - `--pathfinder-debug-particles` or `-P`: Whether the bot should run
 //!   /particle a ton of times to show where it's pathfinding to. You should
 //!   only have this on if the bot has operator permissions, otherwise it'll
 //!   just spam the server console unnecessarily.
 
-#![feature(async_closure)]
-#![feature(trivial_bounds)]
-
 mod commands;
 pub mod killaura;
 
-use std::time::Duration;
-use std::{env, process};
-use std::{sync::Arc, thread};
+use std::{env, process, sync::Arc, thread, time::Duration};
 
-use azalea::brigadier::command_dispatcher::CommandDispatcher;
-use azalea::ecs::prelude::*;
-use azalea::pathfinder::PathfinderDebugParticles;
-use azalea::prelude::*;
-use azalea::swarm::prelude::*;
-use azalea::ClientInformation;
-use commands::{register_commands, CommandSource};
+use azalea::{
+    ClientInformation, brigadier::command_dispatcher::CommandDispatcher, ecs::prelude::*,
+    pathfinder::debug::PathfinderDebugParticles, prelude::*, swarm::prelude::*,
+};
+use commands::{CommandSource, register_commands};
 use parking_lot::Mutex;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> AppExit {
     let args = parse_args();
 
     thread::spawn(deadlock_detection_thread);
@@ -53,22 +46,25 @@ async fn main() {
 
     for username_or_email in &args.accounts {
         let account = if username_or_email.contains('@') {
-            Account::microsoft(&username_or_email).await.unwrap()
+            Account::microsoft(username_or_email).await.unwrap()
         } else {
-            Account::offline(&username_or_email)
+            Account::offline(username_or_email)
         };
 
-        let mut commands = CommandDispatcher::new();
-        register_commands(&mut commands);
-
-        builder = builder.add_account_with_state(account, State::new(args.clone(), commands));
+        builder = builder.add_account_with_state(account, State::new());
     }
+
+    let mut commands = CommandDispatcher::new();
+    register_commands(&mut commands);
 
     builder
         .join_delay(Duration::from_millis(100))
+        .set_swarm_state(SwarmState {
+            args,
+            commands: Arc::new(commands),
+        })
         .start(join_address)
         .await
-        .unwrap();
 }
 
 /// Runs a loop that checks for deadlocks every 10 seconds.
@@ -95,45 +91,45 @@ fn deadlock_detection_thread() {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BotTask {
     #[default]
     None,
 }
 
-#[derive(Component, Clone, Default)]
+#[derive(Clone, Component, Default)]
 pub struct State {
-    pub args: Args,
-    pub commands: Arc<CommandDispatcher<Mutex<CommandSource>>>,
     pub killaura: bool,
     pub task: Arc<Mutex<BotTask>>,
 }
 
 impl State {
-    fn new(args: Args, commands: CommandDispatcher<Mutex<CommandSource>>) -> Self {
+    fn new() -> Self {
         Self {
-            args,
-            commands: Arc::new(commands),
             killaura: true,
             task: Arc::new(Mutex::new(BotTask::None)),
         }
     }
 }
 
-#[derive(Resource, Default, Clone)]
-struct SwarmState;
+#[derive(Clone, Default, Resource)]
+struct SwarmState {
+    pub args: Args,
+    pub commands: Arc<CommandDispatcher<Mutex<CommandSource>>>,
+}
 
 async fn handle(bot: Client, event: azalea::Event, state: State) -> anyhow::Result<()> {
+    let swarm = bot.resource::<SwarmState>();
+
     match event {
         azalea::Event::Init => {
             bot.set_client_information(ClientInformation {
                 view_distance: 32,
                 ..Default::default()
-            })
-            .await?;
-            if state.args.pathfinder_debug_particles {
+            });
+            if swarm.args.pathfinder_debug_particles {
                 bot.ecs
-                    .lock()
+                    .write()
                     .entity_mut(bot.entity)
                     .insert(PathfinderDebugParticles);
             }
@@ -142,7 +138,7 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> anyhow::Resu
             let (Some(username), content) = chat.split_sender_and_content() else {
                 return Ok(());
             };
-            if username != state.args.owner_username {
+            if username != swarm.args.owner_username {
                 return Ok(());
             }
 
@@ -154,7 +150,7 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> anyhow::Resu
                 content.strip_prefix('!').map(|s| s.to_owned())
             };
             if let Some(command) = command {
-                match state.commands.execute(
+                match swarm.commands.execute(
                     command,
                     Mutex::new(CommandSource {
                         bot: bot.clone(),
@@ -170,7 +166,7 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> anyhow::Resu
                             chat: chat.clone(),
                             state: state.clone(),
                         };
-                        command_source.reply(&format!("{err:?}"));
+                        command_source.reply(format!("{err:?}"));
                     }
                 }
             }
@@ -183,19 +179,18 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> anyhow::Resu
                 BotTask::None => {}
             }
         }
+        azalea::Event::Login => {
+            println!("Got login event")
+        }
         _ => {}
     }
 
     Ok(())
 }
-async fn swarm_handle(swarm: Swarm, event: SwarmEvent, _state: SwarmState) -> anyhow::Result<()> {
+async fn swarm_handle(_swarm: Swarm, event: SwarmEvent, _state: SwarmState) -> anyhow::Result<()> {
     match &event {
-        SwarmEvent::Disconnect(account, join_opts) => {
-            println!("bot got kicked! {}", account.username);
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            swarm
-                .add_and_retry_forever_with_opts(account, State::default(), join_opts)
-                .await;
+        SwarmEvent::Disconnect(account, _join_opts) => {
+            println!("bot got kicked! {}", account.username());
         }
         SwarmEvent::Chat(chat) => {
             if chat.message().to_string() == "The particle was not visible for anybody" {
@@ -209,7 +204,7 @@ async fn swarm_handle(swarm: Swarm, event: SwarmEvent, _state: SwarmState) -> an
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Args {
     pub owner_username: String,
     pub accounts: Vec<String>,
@@ -218,9 +213,9 @@ pub struct Args {
 }
 
 fn parse_args() -> Args {
-    let mut owner_username = "admin".to_string();
+    let mut owner_username = "admin".to_owned();
     let mut accounts = Vec::new();
-    let mut server = "localhost".to_string();
+    let mut server = "localhost".to_owned();
     let mut pathfinder_debug_particles = false;
 
     let mut args = env::args().skip(1);
@@ -241,14 +236,14 @@ fn parse_args() -> Args {
                 pathfinder_debug_particles = true;
             }
             _ => {
-                eprintln!("Unknown argument: {}", arg);
+                eprintln!("Unknown argument: {arg}");
                 process::exit(1);
             }
         }
     }
 
     if accounts.is_empty() {
-        accounts.push("azalea".to_string());
+        accounts.push("azalea".to_owned());
     }
 
     Args {

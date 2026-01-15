@@ -1,14 +1,14 @@
 use std::{cmp, num::NonZeroU32, sync::LazyLock};
 
 use azalea_core::{
-    block_hit_result::BlockHitResult,
     direction::{Axis, AxisCycle, Direction},
-    math::{binary_search, EPSILON},
-    position::{BlockPos, Vec3},
+    hit_result::BlockHitResult,
+    math::{EPSILON, binary_search},
+    position::{BlockPos, Vec3, Vec3i},
 };
 
 use super::mergers::IndexMerger;
-use crate::collision::{BitSetDiscreteVoxelShape, DiscreteVoxelShape, AABB};
+use crate::collision::{Aabb, BitSetDiscreteVoxelShape, DiscreteVoxelShape};
 
 pub struct Shapes;
 
@@ -26,24 +26,9 @@ pub fn box_shape(
     max_y: f64,
     max_z: f64,
 ) -> VoxelShape {
-    assert!(min_x >= 0., "min_x must be >= 0 but was {min_x}");
-    assert!(min_y >= 0.);
-    assert!(min_z >= 0.);
-    assert!(max_x >= 0.);
-    assert!(max_y >= 0.);
-    assert!(max_z >= 0.);
+    // we don't check for the numbers being out of bounds because some blocks are
+    // weird and are outside 0-1
 
-    box_shape_unchecked(min_x, min_y, min_z, max_x, max_y, max_z)
-}
-
-pub fn box_shape_unchecked(
-    min_x: f64,
-    min_y: f64,
-    min_z: f64,
-    max_x: f64,
-    max_y: f64,
-    max_z: f64,
-) -> VoxelShape {
     if max_x - min_x < EPSILON && max_y - min_y < EPSILON && max_z - min_z < EPSILON {
         return EMPTY_SHAPE.clone();
     }
@@ -71,12 +56,16 @@ pub fn box_shape_unchecked(
         x_bits,
         y_bits,
         z_bits,
-        (min_x * x_bits as f64).round() as i32,
-        (min_y * y_bits as f64).round() as i32,
-        (min_z * z_bits as f64).round() as i32,
-        (max_x * x_bits as f64).round() as i32,
-        (max_y * y_bits as f64).round() as i32,
-        (max_z * z_bits as f64).round() as i32,
+        Vec3i {
+            x: (min_x * x_bits as f64).round() as i32,
+            y: (min_y * y_bits as f64).round() as i32,
+            z: (min_z * z_bits as f64).round() as i32,
+        },
+        Vec3i {
+            x: (max_x * x_bits as f64).round() as i32,
+            y: (max_y * y_bits as f64).round() as i32,
+            z: (max_z * z_bits as f64).round() as i32,
+        },
     );
     VoxelShape::Cube(CubeVoxelShape::new(DiscreteVoxelShape::BitSet(shape)))
 }
@@ -113,9 +102,9 @@ impl Shapes {
     }
 
     pub fn collide(
-        axis: &Axis,
-        entity_box: &AABB,
-        collision_boxes: &Vec<VoxelShape>,
+        axis: Axis,
+        entity_box: &Aabb,
+        collision_boxes: &[VoxelShape],
         mut movement: f64,
     ) -> f64 {
         for shape in collision_boxes {
@@ -209,7 +198,7 @@ impl Shapes {
     }
 
     /// Check if the op is true anywhere when joining the two shapes
-    /// vanilla calls this joinIsNotEmpty
+    /// vanilla calls this joinIsNotEmpty (join_is_not_empty).
     pub fn matches_anywhere(
         a: &VoxelShape,
         b: &VoxelShape,
@@ -277,12 +266,12 @@ impl Shapes {
         shape2: DiscreteVoxelShape,
         op: impl Fn(bool, bool) -> bool,
     ) -> bool {
-        !merged_x.for_merged_indexes(|var5x, var6, _var7| {
-            merged_y.for_merged_indexes(|var6x, var7x, _var8| {
-                merged_z.for_merged_indexes(|var7, var8x, _var9| {
+        !merged_x.for_merged_indexes(|x, x2, _x3| {
+            merged_y.for_merged_indexes(|y, y2, _y3| {
+                merged_z.for_merged_indexes(|z, z2, _z3| {
                     !op(
-                        shape1.is_full_wide(var5x, var6x, var7),
-                        shape2.is_full_wide(var6, var7x, var8x),
+                        shape1.is_full_wide(Vec3i::new(x, y, z)),
+                        shape2.is_full_wide(Vec3i::new(x2, y2, z2)),
                     )
                 })
             })
@@ -330,7 +319,7 @@ impl Shapes {
     }
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum VoxelShape {
     Array(ArrayVoxelShape),
     Cube(CubeVoxelShape),
@@ -381,16 +370,25 @@ impl VoxelShape {
     }
 
     #[must_use]
-    pub fn move_relative(&self, x: f64, y: f64, z: f64) -> VoxelShape {
+    pub fn move_relative(&self, delta: Vec3) -> VoxelShape {
         if self.shape().is_empty() {
             return EMPTY_SHAPE.clone();
         }
 
         VoxelShape::Array(ArrayVoxelShape::new(
             self.shape().to_owned(),
-            self.get_coords(Axis::X).iter().map(|c| c + x).collect(),
-            self.get_coords(Axis::Y).iter().map(|c| c + y).collect(),
-            self.get_coords(Axis::Z).iter().map(|c| c + z).collect(),
+            self.get_coords(Axis::X)
+                .iter()
+                .map(|c| c + delta.x)
+                .collect(),
+            self.get_coords(Axis::Y)
+                .iter()
+                .map(|c| c + delta.y)
+                .collect(),
+            self.get_coords(Axis::Z)
+                .iter()
+                .map(|c| c + delta.z)
+                .collect(),
         ))
     }
 
@@ -405,20 +403,16 @@ impl VoxelShape {
     }
 
     pub fn find_index(&self, axis: Axis, coord: f64) -> i32 {
-        // let r = binary_search(0, (self.shape().size(axis) + 1) as i32, &|t| {
-        //     coord < self.get(axis, t as usize)
-        // }) - 1;
-        // r
         match self {
             VoxelShape::Cube(s) => s.find_index(axis, coord),
             _ => {
                 let upper_limit = (self.shape().size(axis) + 1) as i32;
-                binary_search(0, upper_limit, &|t| coord < self.get(axis, t as usize)) - 1
+                binary_search(0, upper_limit, |t| coord < self.get(axis, t as usize)) - 1
             }
         }
     }
 
-    pub fn clip(&self, from: &Vec3, to: &Vec3, block_pos: &BlockPos) -> Option<BlockHitResult> {
+    pub fn clip(&self, from: Vec3, to: Vec3, block_pos: BlockPos) -> Option<BlockHitResult> {
         if self.is_empty() {
             return None;
         }
@@ -426,15 +420,15 @@ impl VoxelShape {
         if vector.length_squared() < EPSILON {
             return None;
         }
-        let right_after_start = from + &(vector * 0.0001);
+        let right_after_start = from + (vector * 0.001);
 
-        if self.shape().is_full_wide(
+        if self.shape().is_full_wide(Vec3i::new(
             self.find_index(Axis::X, right_after_start.x - block_pos.x as f64),
             self.find_index(Axis::Y, right_after_start.y - block_pos.y as f64),
             self.find_index(Axis::Z, right_after_start.z - block_pos.z as f64),
-        ) {
+        )) {
             Some(BlockHitResult {
-                block_pos: *block_pos,
+                block_pos,
                 direction: Direction::nearest(vector).opposite(),
                 location: right_after_start,
                 inside: true,
@@ -442,14 +436,14 @@ impl VoxelShape {
                 world_border: false,
             })
         } else {
-            AABB::clip_iterable(&self.to_aabbs(), from, to, block_pos)
+            Aabb::clip_iterable(&self.to_aabbs(), from, to, block_pos)
         }
     }
 
-    pub fn collide(&self, axis: &Axis, entity_box: &AABB, movement: f64) -> f64 {
-        self.collide_x(AxisCycle::between(*axis, Axis::X), entity_box, movement)
+    pub fn collide(&self, axis: Axis, entity_box: &Aabb, movement: f64) -> f64 {
+        self.collide_x(AxisCycle::between(axis, Axis::X), entity_box, movement)
     }
-    pub fn collide_x(&self, axis_cycle: AxisCycle, entity_box: &AABB, mut movement: f64) -> f64 {
+    pub fn collide_x(&self, axis_cycle: AxisCycle, entity_box: &Aabb, mut movement: f64) -> f64 {
         if self.shape().is_empty() {
             return movement;
         }
@@ -493,7 +487,7 @@ impl VoxelShape {
                     for z in z_min_index..z_max_index {
                         if self
                             .shape()
-                            .is_full_wide_axis_cycle(inverse_axis_cycle, x, y, z)
+                            .is_full_wide_axis_cycle(inverse_axis_cycle, Vec3i { x, y, z })
                         {
                             let var23 = self.get(x_axis, x as usize) - max_x;
                             if var23 >= -EPSILON {
@@ -510,7 +504,7 @@ impl VoxelShape {
                     for z in z_min_index..z_max_index {
                         if self
                             .shape()
-                            .is_full_wide_axis_cycle(inverse_axis_cycle, x, y, z)
+                            .is_full_wide_axis_cycle(inverse_axis_cycle, Vec3i { x, y, z })
                         {
                             let var23 = self.get(x_axis, (x + 1) as usize) - min_x;
                             if var23 <= EPSILON {
@@ -526,13 +520,6 @@ impl VoxelShape {
         movement
     }
 
-    // public VoxelShape optimize() {
-    //     VoxelShape[] var1 = new VoxelShape[]{Shapes.empty()};
-    //     this.forAllBoxes((var1x, var3, var5, var7, var9, var11) -> {
-    //         var1[0] = Shapes.joinUnoptimized(var1[0], Shapes.box(var1x, var3,
-    // var5, var7, var9, var11), BooleanOp.OR);     });
-    //     return var1[0];
-    // }
     fn optimize(&self) -> VoxelShape {
         let mut shape = EMPTY_SHAPE.clone();
         self.for_all_boxes(|var1x, var3, var5, var7, var9, var11| {
@@ -545,35 +532,10 @@ impl VoxelShape {
         shape
     }
 
-    // public void forAllBoxes(Shapes.DoubleLineConsumer var1) {
-    //     DoubleList var2 = this.getCoords(Direction.Axis.X);
-    //     DoubleList var3 = this.getCoords(Direction.Axis.Y);
-    //     DoubleList var4 = this.getCoords(Direction.Axis.Z);
-    //     this.shape.forAllBoxes((var4x, var5, var6, var7, var8, var9) -> {
-    //     var1.consume(var2.getDouble(var4x), var3.getDouble(var5),
-    // var4.getDouble(var6), var2.getDouble(var7), var3.getDouble(var8),
-    // var4.getDouble(var9));     }, true);
-    // }
     pub fn for_all_boxes(&self, mut consumer: impl FnMut(f64, f64, f64, f64, f64, f64))
     where
         Self: Sized,
     {
-        // let x_coords = self.get_coords(Axis::X);
-        // let y_coords = self.get_coords(Axis::Y);
-        // let z_coords = self.get_coords(Axis::Z);
-        // self.shape().for_all_boxes(
-        //     |var4x, var5, var6, var7, var8, var9| {
-        //         consumer(
-        //             x_coords[var4x as usize],
-        //             y_coords[var5 as usize],
-        //             z_coords[var6 as usize],
-        //             x_coords[var7 as usize],
-        //             y_coords[var8 as usize],
-        //             z_coords[var9 as usize],
-        //         )
-        //     },
-        //     true,
-        // );
         let x_coords = self.get_coords(Axis::X);
         let y_coords = self.get_coords(Axis::Y);
         let z_coords = self.get_coords(Axis::Z);
@@ -592,31 +554,40 @@ impl VoxelShape {
         );
     }
 
-    pub fn to_aabbs(&self) -> Vec<AABB> {
+    pub fn to_aabbs(&self) -> Vec<Aabb> {
         let mut aabbs = Vec::new();
         self.for_all_boxes(|min_x, min_y, min_z, max_x, max_y, max_z| {
-            aabbs.push(AABB {
-                min_x,
-                min_y,
-                min_z,
-                max_x,
-                max_y,
-                max_z,
+            aabbs.push(Aabb {
+                min: Vec3::new(min_x, min_y, min_z),
+                max: Vec3::new(max_x, max_y, max_z),
             });
         });
         aabbs
     }
-}
 
-impl From<AABB> for VoxelShape {
-    fn from(aabb: AABB) -> Self {
-        box_shape_unchecked(
-            aabb.min_x, aabb.min_y, aabb.min_z, aabb.max_x, aabb.max_y, aabb.max_z,
-        )
+    pub fn bounds(&self) -> Aabb {
+        assert!(!self.is_empty(), "Can't get bounds for empty shape");
+        Aabb {
+            min: Vec3::new(self.min(Axis::X), self.min(Axis::Y), self.min(Axis::Z)),
+            max: Vec3::new(self.max(Axis::X), self.max(Axis::Y), self.max(Axis::Z)),
+        }
     }
 }
 
-#[derive(Clone, PartialEq, Debug)]
+impl From<&Aabb> for VoxelShape {
+    fn from(aabb: &Aabb) -> Self {
+        box_shape(
+            aabb.min.x, aabb.min.y, aabb.min.z, aabb.max.x, aabb.max.y, aabb.max.z,
+        )
+    }
+}
+impl From<Aabb> for VoxelShape {
+    fn from(aabb: Aabb) -> Self {
+        VoxelShape::from(&aabb)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ArrayVoxelShape {
     shape: DiscreteVoxelShape,
     // TODO: check where faces is used in minecraft
@@ -628,7 +599,7 @@ pub struct ArrayVoxelShape {
     pub zs: Vec<f64>,
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CubeVoxelShape {
     shape: DiscreteVoxelShape,
     // TODO: check where faces is used in minecraft
@@ -674,7 +645,6 @@ impl ArrayVoxelShape {
 
 impl CubeVoxelShape {
     pub fn new(shape: DiscreteVoxelShape) -> Self {
-        // pre-calculate the coor
         let x_coords = Self::calculate_coords(&shape, Axis::X);
         let y_coords = Self::calculate_coords(&shape, Axis::Y);
         let z_coords = Self::calculate_coords(&shape, Axis::Z);
@@ -710,7 +680,7 @@ impl CubeVoxelShape {
 
     fn find_index(&self, axis: Axis, coord: f64) -> i32 {
         let n = self.shape().size(axis);
-        (f64::clamp(coord * (n as f64), -1f64, n as f64)) as i32
+        f64::floor(f64::clamp(coord * (n as f64), -1f64, n as f64)) as i32
     }
 }
 
@@ -780,5 +750,33 @@ mod tests {
         // detect if the shapes intersect at all
         let joined = Shapes::matches_anywhere(&shape, &shape2, |a, b| a && b);
         assert!(joined, "Shapes should intersect");
+    }
+
+    #[test]
+    fn clip_in_front_of_block() {
+        let block_shape = &*BLOCK_SHAPE;
+        let block_hit_result = block_shape
+            .clip(
+                Vec3::new(-0.3, 0.5, 0.),
+                Vec3::new(5.3, 0.5, 0.),
+                BlockPos::new(0, 0, 0),
+            )
+            .unwrap();
+
+        assert_eq!(
+            block_hit_result,
+            BlockHitResult {
+                location: Vec3 {
+                    x: 0.0,
+                    y: 0.5,
+                    z: 0.0
+                },
+                direction: Direction::West,
+                block_pos: BlockPos { x: 0, y: 0, z: 0 },
+                inside: false,
+                world_border: false,
+                miss: false
+            }
+        );
     }
 }

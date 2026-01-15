@@ -1,32 +1,40 @@
+use core::f32;
 use std::{
     cell::{RefCell, UnsafeCell},
     sync::Arc,
 };
 
-use azalea_block::BlockState;
+use azalea_block::{BlockState, properties};
 use azalea_core::{
-    bitset::FixedBitSet,
+    bitset::FastFixedBitSet,
     position::{BlockPos, ChunkPos, ChunkSectionBlockPos, ChunkSectionPos},
 };
 use azalea_physics::collision::BlockWithShape;
-use azalea_world::Instance;
+use azalea_registry::{builtin::BlockKind, tags};
+use azalea_world::{World, palette::PalettedContainer};
 use parking_lot::RwLock;
 
 use super::{mining::MiningCache, rel_block_pos::RelBlockPos};
 
 /// An efficient representation of the world used for the pathfinder.
 pub struct CachedWorld {
-    /// The origin that the [`RelBlockPos`] types will be relative to. This is
-    /// for an optimization that reduces the size of the block positions
+    /// The origin that the [`RelBlockPos`] types will be relative to.
+    ///
+    /// This is for an optimization that reduces the size of the block positions
     /// that are used by the pathfinder.
     origin: BlockPos,
 
     min_y: i32,
-    world_lock: Arc<RwLock<Instance>>,
+    world_lock: Arc<RwLock<World>>,
 
     // we store `PalettedContainer`s instead of `Chunk`s or `Section`s because it doesn't contain
     // any unnecessary data like heightmaps or biomes.
-    cached_chunks: RefCell<Vec<(ChunkPos, Vec<azalea_world::palette::PalettedContainer>)>>,
+    cached_chunks: RefCell<
+        Vec<(
+            ChunkPos,
+            Vec<azalea_world::palette::PalettedContainer<BlockState>>,
+        )>,
+    >,
     last_chunk_cache_index: RefCell<Option<usize>>,
 
     cached_blocks: UnsafeCell<CachedSections>,
@@ -47,10 +55,10 @@ impl CachedSections {
         if let Some(last_item) = self.sections.get(self.last_index) {
             if last_item.pos == pos {
                 return Some(&mut self.sections[self.last_index]);
-            } else if let Some(second_last_item) = self.sections.get(self.second_last_index) {
-                if second_last_item.pos == pos {
-                    return Some(&mut self.sections[self.second_last_index]);
-                }
+            } else if let Some(second_last_item) = self.sections.get(self.second_last_index)
+                && second_last_item.pos == pos
+            {
+                return Some(&mut self.sections[self.second_last_index]);
             }
         }
 
@@ -81,12 +89,22 @@ impl CachedSections {
 
 pub struct CachedSection {
     pub pos: ChunkSectionPos,
-    pub passable_bitset: FixedBitSet<{ 4096_usize.div_ceil(8) }>,
-    pub solid_bitset: FixedBitSet<{ 4096_usize.div_ceil(8) }>,
+    pub bitsets: Box<SectionBitsets>,
+}
+#[derive(Default)]
+pub struct SectionBitsets {
+    /// Blocks that we can fully pass through (like air).
+    pub passable: FastFixedBitSet<4096>,
+    /// Blocks that we can stand on and do parkour from.
+    pub solid: FastFixedBitSet<4096>,
+    /// Blocks that we can stand on but might not be able to parkour from.
+    pub standable: FastFixedBitSet<4096>,
+    /// Water source blocks.
+    pub water: FastFixedBitSet<4096>,
 }
 
 impl CachedWorld {
-    pub fn new(world_lock: Arc<RwLock<Instance>>, origin: BlockPos) -> Self {
+    pub fn new(world_lock: Arc<RwLock<World>>, origin: BlockPos) -> Self {
         let min_y = world_lock.read().chunks.min_y;
         Self {
             origin,
@@ -97,8 +115,11 @@ impl CachedWorld {
             cached_blocks: Default::default(),
             // this uses about 12mb of memory. it *really* helps though.
             cached_mining_costs: UnsafeCell::new(
-                vec![(RelBlockPos::new(i16::MAX, i32::MAX, i16::MAX), 0.); 2usize.pow(20)]
-                    .into_boxed_slice(),
+                vec![
+                    (RelBlockPos::new(i16::MAX, i32::MAX, i16::MAX), 0.);
+                    CACHED_MINING_COSTS_SIZE
+                ]
+                .into_boxed_slice(),
             ),
         }
     }
@@ -115,7 +136,7 @@ impl CachedWorld {
     fn with_section<T>(
         &self,
         section_pos: ChunkSectionPos,
-        f: impl FnOnce(&azalea_world::palette::PalettedContainer) -> T,
+        f: impl FnOnce(&azalea_world::palette::PalettedContainer<BlockState>) -> T,
     ) -> Option<T> {
         if section_pos.y * 16 < self.min_y {
             // y position is out of bounds
@@ -130,17 +151,17 @@ impl CachedWorld {
 
         // optimization: avoid doing the iter lookup if the last chunk we looked up is
         // the same
-        if let Some(last_chunk_cache_index) = *self.last_chunk_cache_index.borrow() {
-            if cached_chunks[last_chunk_cache_index].0 == chunk_pos {
-                // don't bother with the iter lookup
-                let sections = &cached_chunks[last_chunk_cache_index].1;
-                if section_index >= sections.len() {
-                    // y position is out of bounds
-                    return None;
-                };
-                let section: &azalea_world::palette::PalettedContainer = &sections[section_index];
-                return Some(f(section));
-            }
+        if let Some(last_chunk_cache_index) = *self.last_chunk_cache_index.borrow()
+            && cached_chunks[last_chunk_cache_index].0 == chunk_pos
+        {
+            // don't bother with the iter lookup
+            let sections = &cached_chunks[last_chunk_cache_index].1;
+            if section_index >= sections.len() {
+                // y position is out of bounds
+                return None;
+            };
+            let section = &sections[section_index];
+            return Some(f(section));
         }
 
         // get section from cache
@@ -161,7 +182,7 @@ impl CachedWorld {
                 return None;
             };
             *self.last_chunk_cache_index.borrow_mut() = Some(chunk_index);
-            let section: &azalea_world::palette::PalettedContainer = &sections[section_index];
+            let section = &sections[section_index];
             return Some(f(section));
         }
 
@@ -169,11 +190,11 @@ impl CachedWorld {
         let chunk = world.chunks.get(&chunk_pos)?;
         let chunk = chunk.read();
 
-        let sections: Vec<azalea_world::palette::PalettedContainer> = chunk
+        let sections = chunk
             .sections
             .iter()
             .map(|section| section.states.clone())
-            .collect();
+            .collect::<Vec<PalettedContainer<BlockState>>>();
 
         if section_index >= sections.len() {
             // y position is out of bounds
@@ -189,82 +210,116 @@ impl CachedWorld {
         Some(r)
     }
 
-    fn calculate_bitsets_for_section(&self, section_pos: ChunkSectionPos) -> Option<CachedSection> {
-        self.with_section(section_pos, |section| {
-            let mut passable_bitset = FixedBitSet::<{ 4096_usize.div_ceil(8) }>::new();
-            let mut solid_bitset = FixedBitSet::<{ 4096_usize.div_ceil(8) }>::new();
-            for i in 0..4096 {
-                let block_state_id = section.get_at_index(i);
-                let block_state = BlockState::try_from(block_state_id).unwrap_or(BlockState::AIR);
-                if is_block_state_passable(block_state) {
-                    passable_bitset.set(i);
+    fn calculate_bitsets_for_section(&self, section_pos: ChunkSectionPos) -> CachedSection {
+        let bitsets = self
+            .with_section(section_pos, |section| {
+                let mut passable_bitset = FastFixedBitSet::<4096>::new();
+                let mut solid_bitset = FastFixedBitSet::<4096>::new();
+                let mut standable_bitset = FastFixedBitSet::<4096>::new();
+                let mut water_bitset = FastFixedBitSet::<4096>::new();
+
+                for i in 0..4096 {
+                    let block_state = section.get_at_index(i);
+                    if is_block_state_passable(block_state) {
+                        passable_bitset.set(i);
+                    }
+                    if is_block_state_solid(block_state) {
+                        solid_bitset.set(i);
+                    }
+                    if is_block_state_standable(block_state) {
+                        standable_bitset.set(i);
+                    }
+                    if is_block_state_water(block_state) {
+                        water_bitset.set(i);
+                    }
                 }
-                if is_block_state_solid(block_state) {
-                    solid_bitset.set(i);
-                }
-            }
-            CachedSection {
-                pos: section_pos,
-                passable_bitset,
-                solid_bitset,
-            }
-        })
+                Box::new(SectionBitsets {
+                    passable: passable_bitset,
+                    solid: solid_bitset,
+                    standable: standable_bitset,
+                    water: water_bitset,
+                })
+            })
+            .unwrap_or_default();
+
+        CachedSection {
+            pos: section_pos,
+            bitsets,
+        }
+    }
+
+    fn check_bitset_for_block(
+        &self,
+        pos: BlockPos,
+        cb: impl FnOnce(&SectionBitsets, usize) -> bool,
+    ) -> bool {
+        let (section_pos, section_block_pos) =
+            (ChunkSectionPos::from(pos), ChunkSectionBlockPos::from(pos));
+        let index = u16::from(section_block_pos) as usize;
+        // SAFETY: we're only accessing this from one thread
+        let cached_blocks = unsafe { &mut *self.cached_blocks.get() };
+        if let Some(cached) = cached_blocks.get_mut(section_pos) {
+            return cb(&cached.bitsets, index);
+        }
+
+        let cached = self.calculate_bitsets_for_section(section_pos);
+        let passable = cb(&cached.bitsets, index);
+        cached_blocks.insert(cached);
+        passable
     }
 
     pub fn is_block_passable(&self, pos: RelBlockPos) -> bool {
         self.is_block_pos_passable(pos.apply(self.origin))
     }
-
     fn is_block_pos_passable(&self, pos: BlockPos) -> bool {
+        self.check_bitset_for_block(pos, |bitsets, index| bitsets.passable.index(index))
+    }
+
+    pub fn is_block_water(&self, pos: RelBlockPos) -> bool {
+        self.is_block_pos_water(pos.apply(self.origin))
+    }
+    fn is_block_pos_water(&self, pos: BlockPos) -> bool {
+        self.check_bitset_for_block(pos, |bitsets, index| bitsets.water.index(index))
+    }
+
+    /// Get the block state at the given position.
+    ///
+    /// This is relatively slow, so you should avoid it whenever possible.
+    pub fn get_block_state(&self, pos: RelBlockPos) -> BlockState {
+        self.get_block_state_at_pos(pos.apply(self.origin))
+    }
+
+    fn get_block_state_at_pos(&self, pos: BlockPos) -> BlockState {
         let (section_pos, section_block_pos) =
             (ChunkSectionPos::from(pos), ChunkSectionBlockPos::from(pos));
         let index = u16::from(section_block_pos) as usize;
-        // SAFETY: we're only accessing this from one thread
-        let cached_blocks = unsafe { &mut *self.cached_blocks.get() };
-        if let Some(cached) = cached_blocks.get_mut(section_pos) {
-            return cached.passable_bitset.index(index);
-        }
 
-        let Some(cached) = self.calculate_bitsets_for_section(section_pos) else {
-            return false;
-        };
-        let passable = cached.passable_bitset.index(index);
-        cached_blocks.insert(cached);
-        passable
+        self.with_section(section_pos, |section| section.get_at_index(index))
+            .unwrap_or_default()
     }
 
     pub fn is_block_solid(&self, pos: RelBlockPos) -> bool {
         self.is_block_pos_solid(pos.apply(self.origin))
     }
-
-    fn is_block_pos_solid(&self, pos: BlockPos) -> bool {
-        let (section_pos, section_block_pos) =
-            (ChunkSectionPos::from(pos), ChunkSectionBlockPos::from(pos));
-        let index = u16::from(section_block_pos) as usize;
-        // SAFETY: we're only accessing this from one thread
-        let cached_blocks = unsafe { &mut *self.cached_blocks.get() };
-        if let Some(cached) = cached_blocks.get_mut(section_pos) {
-            return cached.solid_bitset.index(index);
-        }
-
-        let Some(cached) = self.calculate_bitsets_for_section(section_pos) else {
-            return false;
-        };
-        let solid = cached.solid_bitset.index(index);
-        cached_blocks.insert(cached);
-        solid
+    pub fn is_block_standable(&self, pos: RelBlockPos) -> bool {
+        self.is_block_pos_standable(pos.apply(self.origin))
     }
 
-    /// Returns how much it costs to break this block. Returns 0 if the block is
-    /// already passable.
+    fn is_block_pos_solid(&self, pos: BlockPos) -> bool {
+        self.check_bitset_for_block(pos, |bitsets, index| bitsets.solid.index(index))
+    }
+    fn is_block_pos_standable(&self, pos: BlockPos) -> bool {
+        self.check_bitset_for_block(pos, |bitsets, index| bitsets.standable.index(index))
+    }
+
+    /// Returns how much it costs to break this block.
+    ///
+    /// Returns 0 if the block is already passable.
     pub fn cost_for_breaking_block(&self, pos: RelBlockPos, mining_cache: &MiningCache) -> f32 {
         // SAFETY: pathfinding is single-threaded
         let cached_mining_costs = unsafe { &mut *self.cached_mining_costs.get() };
-        // 20 bits total:
-        // 8 bits for x, 4 bits for y, 8 bits for z
-        let hash_index =
-            (pos.x as usize & 0xff) << 12 | (pos.y as usize & 0xf) << 8 | (pos.z as usize & 0xff);
-        debug_assert!(hash_index < 1048576);
+
+        let hash_index = calculate_cached_mining_costs_index(pos);
         let &(cached_pos, potential_cost) =
             unsafe { cached_mining_costs.get_unchecked(hash_index) };
         if cached_pos == pos {
@@ -303,9 +358,7 @@ impl CachedWorld {
         let west_is_in_same_section = section_block_pos.x != 0;
 
         let Some(mining_cost) = self.with_section(section_pos, |section| {
-            let block_state =
-                BlockState::try_from(section.get_at_index(u16::from(section_block_pos) as usize))
-                    .unwrap_or_default();
+            let block_state = section.get_at_index(u16::from(section_block_pos) as usize);
             let mining_cost = mining_cache.cost_for(block_state);
 
             if mining_cost == f32::INFINITY {
@@ -315,10 +368,7 @@ impl CachedWorld {
 
             // if there's a falling block or liquid above this block, abort
             if up_is_in_same_section {
-                let up_block = BlockState::try_from(
-                    section.get_at_index(u16::from(section_block_pos.up(1)) as usize),
-                )
-                .unwrap_or_default();
+                let up_block = section.get_at_index(u16::from(section_block_pos.up(1)) as usize);
                 if mining_cache.is_liquid(up_block) || mining_cache.is_falling_block(up_block) {
                     return f32::INFINITY;
                 }
@@ -326,10 +376,8 @@ impl CachedWorld {
 
             // if there's a liquid to the north of this block, abort
             if north_is_in_same_section {
-                let north_block = BlockState::try_from(
-                    section.get_at_index(u16::from(section_block_pos.north(1)) as usize),
-                )
-                .unwrap_or_default();
+                let north_block =
+                    section.get_at_index(u16::from(section_block_pos.north(1)) as usize);
                 if mining_cache.is_liquid(north_block) {
                     return f32::INFINITY;
                 }
@@ -337,10 +385,8 @@ impl CachedWorld {
 
             // liquid to the east
             if east_is_in_same_section {
-                let east_block = BlockState::try_from(
-                    section.get_at_index(u16::from(section_block_pos.east(1)) as usize),
-                )
-                .unwrap_or_default();
+                let east_block =
+                    section.get_at_index(u16::from(section_block_pos.east(1)) as usize);
                 if mining_cache.is_liquid(east_block) {
                     return f32::INFINITY;
                 }
@@ -348,10 +394,8 @@ impl CachedWorld {
 
             // liquid to the south
             if south_is_in_same_section {
-                let south_block = BlockState::try_from(
-                    section.get_at_index(u16::from(section_block_pos.south(1)) as usize),
-                )
-                .unwrap_or_default();
+                let south_block =
+                    section.get_at_index(u16::from(section_block_pos.south(1)) as usize);
                 if mining_cache.is_liquid(south_block) {
                     return f32::INFINITY;
                 }
@@ -359,10 +403,8 @@ impl CachedWorld {
 
             // liquid to the west
             if west_is_in_same_section {
-                let west_block = BlockState::try_from(
-                    section.get_at_index(u16::from(section_block_pos.west(1)) as usize),
-                )
-                .unwrap_or_default();
+                let west_block =
+                    section.get_at_index(u16::from(section_block_pos.west(1)) as usize);
                 if mining_cache.is_liquid(west_block) {
                     return f32::INFINITY;
                 }
@@ -390,10 +432,7 @@ impl CachedWorld {
         let check_should_avoid_this_block = |pos: BlockPos, check: &dyn Fn(BlockState) -> bool| {
             let block_state = self
                 .with_section(ChunkSectionPos::from(pos), |section| {
-                    BlockState::try_from(
-                        section.get_at_index(u16::from(ChunkSectionBlockPos::from(pos)) as usize),
-                    )
-                    .unwrap_or_default()
+                    section.get_at_index(u16::from(ChunkSectionBlockPos::from(pos)) as usize)
                 })
                 .unwrap_or_default();
             check(block_state)
@@ -444,17 +483,19 @@ impl CachedWorld {
             + self.cost_for_breaking_block(pos.up(1), mining_cache)
     }
 
-    /// Whether we can stand in this position. Checks if the block below is
-    /// solid, and that the two blocks above that are passable.
+    /// Whether we can stand in this position.
+    ///
+    /// Checks if the block below is solid, and that the two blocks above that
+    /// are passable.
     pub fn is_standable(&self, pos: RelBlockPos) -> bool {
         self.is_standable_at_block_pos(pos.apply(self.origin))
     }
     fn is_standable_at_block_pos(&self, pos: BlockPos) -> bool {
-        self.is_block_pos_solid(pos.down(1)) && self.is_passable_at_block_pos(pos)
+        self.is_block_pos_standable(pos.down(1)) && self.is_passable_at_block_pos(pos)
     }
 
     pub fn cost_for_standing(&self, pos: RelBlockPos, mining_cache: &MiningCache) -> f32 {
-        if !self.is_block_solid(pos.down(1)) {
+        if !self.is_block_standable(pos.down(1)) {
             return f32::INFINITY;
         }
         self.cost_for_passing(pos, mining_cache)
@@ -474,102 +515,181 @@ impl CachedWorld {
         }
         distance
     }
+
+    pub fn origin(&self) -> BlockPos {
+        self.origin
+    }
 }
 
-/// whether this block is passable
-pub fn is_block_state_passable(block: BlockState) -> bool {
+const CACHED_MINING_COSTS_SIZE: usize = 2usize.pow(22);
+fn calculate_cached_mining_costs_index(pos: RelBlockPos) -> usize {
+    // create a 22-bit index by taking the bottom bits from each axis
+
+    const X_BITS: usize = 8;
+    const Y_BITS: usize = 6;
+    const Z_BITS: usize = 8;
+
+    const X_MASK: usize = (1 << X_BITS) - 1;
+    const Y_MASK: usize = (1 << Y_BITS) - 1;
+    const Z_MASK: usize = (1 << Z_BITS) - 1;
+
+    let hash_index = ((pos.x as usize & X_MASK) << (Y_BITS + Z_BITS))
+        | ((pos.z as usize & Z_MASK) << Y_BITS)
+        | (pos.y as usize & Y_MASK);
+    debug_assert!(hash_index < CACHED_MINING_COSTS_SIZE);
+    hash_index
+}
+
+/// Whether our client could pass through this block.
+pub fn is_block_state_passable(block_state: BlockState) -> bool {
     // i already tried optimizing this by having it cache in an IntMap/FxHashMap but
     // it wasn't measurably faster
 
-    if block.is_air() {
+    if block_state.is_air() {
         // fast path
         return true;
     }
-    if !block.is_shape_empty() {
+    if !block_state.is_collision_shape_empty() {
         return false;
     }
-    let registry_block = azalea_registry::Block::from(block);
-    if registry_block == azalea_registry::Block::Water {
+    let registry_block = BlockKind::from(block_state);
+    if registry_block == BlockKind::Water {
         return false;
     }
-    if block
+    if block_state
         .property::<azalea_block::properties::Waterlogged>()
         .unwrap_or_default()
     {
         return false;
     }
-    if registry_block == azalea_registry::Block::Lava {
+    if registry_block == BlockKind::Lava {
         return false;
     }
     // block.waterlogged currently doesn't account for seagrass and some other water
     // blocks
-    if block == azalea_registry::Block::Seagrass.into() {
+    if block_state == BlockKind::Seagrass.into() {
         return false;
     }
 
     // don't walk into fire
-    if registry_block == azalea_registry::Block::Fire
-        || registry_block == azalea_registry::Block::SoulFire
-    {
+    if registry_block == BlockKind::Fire || registry_block == BlockKind::SoulFire {
+        return false;
+    }
+
+    if registry_block == BlockKind::PowderSnow {
+        // we can't jump out of powder snow
+        return false;
+    }
+
+    if registry_block == BlockKind::SweetBerryBush {
+        // these hurt us
         return false;
     }
 
     true
 }
 
-/// whether this block has a solid hitbox (i.e. we can stand on it)
-pub fn is_block_state_solid(block: BlockState) -> bool {
-    if block.is_air() {
+/// Whether this block has a solid hitbox at the top (i.e. we can stand on it
+/// and do parkour from it).
+#[inline]
+pub fn is_block_state_solid(block_state: BlockState) -> bool {
+    if block_state.is_air() {
         // fast path
         return false;
     }
-    block.is_shape_full()
+
+    // hazard
+    if block_state == BlockState::from(BlockKind::MagmaBlock) {
+        return false;
+    };
+
+    if block_state.is_collision_shape_full() {
+        return true;
+    }
+
+    if matches!(
+        block_state.property::<properties::Type>(),
+        Some(properties::Type::Top | properties::Type::Double)
+    ) {
+        // top slabs
+        return true;
+    }
+
+    let block = BlockKind::from(block_state);
+    // solid enough
+    if matches!(block, BlockKind::DirtPath | BlockKind::Farmland) {
+        return true;
+    }
+
+    false
+}
+
+/// Whether we can stand on this block (but not necessarily do parkour jumps
+/// from it).
+pub fn is_block_state_standable(block_state: BlockState) -> bool {
+    if is_block_state_solid(block_state) {
+        return true;
+    }
+    if is_block_state_water(block_state) {
+        return true;
+    }
+
+    let block = BlockKind::from(block_state);
+    if tags::blocks::SLABS.contains(&block) || tags::blocks::STAIRS.contains(&block) {
+        return true;
+    }
+
+    false
+}
+
+pub fn is_block_state_water(block_state: BlockState) -> bool {
+    // only the default blockstate, which is source blocks
+    block_state == BlockState::from(BlockKind::Water)
 }
 
 #[cfg(test)]
 mod tests {
-
-    use azalea_world::{Chunk, ChunkStorage, PartialInstance};
+    use azalea_world::{Chunk, ChunkStorage, PartialWorld};
 
     use super::*;
 
     #[test]
     fn test_is_passable() {
-        let mut partial_world = PartialInstance::default();
+        let mut partial_world = PartialWorld::default();
         let mut world = ChunkStorage::default();
 
         partial_world
             .chunks
             .set(&ChunkPos { x: 0, z: 0 }, Some(Chunk::default()), &mut world);
         partial_world.chunks.set_block_state(
-            &BlockPos::new(0, 0, 0),
-            azalea_registry::Block::Stone.into(),
+            BlockPos::new(0, 0, 0),
+            BlockKind::Stone.into(),
             &world,
         );
         partial_world
             .chunks
-            .set_block_state(&BlockPos::new(0, 1, 0), BlockState::AIR, &world);
+            .set_block_state(BlockPos::new(0, 1, 0), BlockState::AIR, &world);
 
         let ctx = CachedWorld::new(Arc::new(RwLock::new(world.into())), BlockPos::default());
         assert!(!ctx.is_block_pos_passable(BlockPos::new(0, 0, 0)));
-        assert!(ctx.is_block_pos_passable(BlockPos::new(0, 1, 0),));
+        assert!(ctx.is_block_pos_passable(BlockPos::new(0, 1, 0)));
     }
 
     #[test]
     fn test_is_solid() {
-        let mut partial_world = PartialInstance::default();
+        let mut partial_world = PartialWorld::default();
         let mut world = ChunkStorage::default();
         partial_world
             .chunks
             .set(&ChunkPos { x: 0, z: 0 }, Some(Chunk::default()), &mut world);
         partial_world.chunks.set_block_state(
-            &BlockPos::new(0, 0, 0),
-            azalea_registry::Block::Stone.into(),
+            BlockPos::new(0, 0, 0),
+            BlockKind::Stone.into(),
             &world,
         );
         partial_world
             .chunks
-            .set_block_state(&BlockPos::new(0, 1, 0), BlockState::AIR, &world);
+            .set_block_state(BlockPos::new(0, 1, 0), BlockState::AIR, &world);
 
         let ctx = CachedWorld::new(Arc::new(RwLock::new(world.into())), BlockPos::default());
         assert!(ctx.is_block_pos_solid(BlockPos::new(0, 0, 0)));
@@ -578,25 +698,25 @@ mod tests {
 
     #[test]
     fn test_is_standable() {
-        let mut partial_world = PartialInstance::default();
+        let mut partial_world = PartialWorld::default();
         let mut world = ChunkStorage::default();
         partial_world
             .chunks
             .set(&ChunkPos { x: 0, z: 0 }, Some(Chunk::default()), &mut world);
         partial_world.chunks.set_block_state(
-            &BlockPos::new(0, 0, 0),
-            azalea_registry::Block::Stone.into(),
+            BlockPos::new(0, 0, 0),
+            BlockKind::Stone.into(),
             &world,
         );
         partial_world
             .chunks
-            .set_block_state(&BlockPos::new(0, 1, 0), BlockState::AIR, &world);
+            .set_block_state(BlockPos::new(0, 1, 0), BlockState::AIR, &world);
         partial_world
             .chunks
-            .set_block_state(&BlockPos::new(0, 2, 0), BlockState::AIR, &world);
+            .set_block_state(BlockPos::new(0, 2, 0), BlockState::AIR, &world);
         partial_world
             .chunks
-            .set_block_state(&BlockPos::new(0, 3, 0), BlockState::AIR, &world);
+            .set_block_state(BlockPos::new(0, 3, 0), BlockState::AIR, &world);
 
         let ctx = CachedWorld::new(Arc::new(RwLock::new(world.into())), BlockPos::default());
         assert!(ctx.is_standable_at_block_pos(BlockPos::new(0, 1, 0)));

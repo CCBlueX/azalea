@@ -2,12 +2,11 @@ pub mod combat;
 pub mod debug;
 pub mod movement;
 
-use azalea::brigadier::prelude::*;
-use azalea::chat::ChatPacket;
-use azalea::ecs::prelude::*;
-use azalea::entity::metadata::Player;
-use azalea::Client;
-use azalea::GameProfileComponent;
+use azalea::{
+    Client, brigadier::prelude::*, chat::ChatPacket, entity::metadata::Player,
+    player::GameProfileComponent,
+};
+use bevy_ecs::query::With;
 use parking_lot::Mutex;
 
 use crate::State;
@@ -21,20 +20,22 @@ pub struct CommandSource {
 }
 
 impl CommandSource {
-    pub fn reply(&self, message: &str) {
+    pub fn reply(&self, message: impl Into<String>) {
+        let message = message.into();
         if self.chat.is_whisper() {
             self.bot
-                .chat(&format!("/w {} {}", self.chat.username().unwrap(), message));
+                .chat(format!("/w {} {message}", self.chat.sender().unwrap()));
         } else {
             self.bot.chat(message);
         }
     }
 
-    pub fn entity(&mut self) -> Option<Entity> {
-        let username = self.chat.username()?;
-        self.bot.entity_by::<With<Player>, &GameProfileComponent>(
-            |profile: &&GameProfileComponent| profile.name == username,
-        )
+    pub fn entity(&self) -> Option<azalea::EntityRef> {
+        let username = self.chat.sender()?;
+        self.bot
+            .any_entity_by::<&GameProfileComponent, With<Player>>(
+                |profile: &GameProfileComponent| profile.name == username,
+            )
     }
 }
 

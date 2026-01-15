@@ -1,12 +1,10 @@
-use std::io::Cursor;
+use std::io::{self, Cursor, Write};
 
-use azalea_buf::{AzBuf, AzaleaRead, BufReadError};
+use azalea_buf::{AzBuf, BufReadError};
 use azalea_core::{bitset::FixedBitSet, position::BlockPos};
 use azalea_protocol_macros::ServerboundGamePacket;
 
-use crate::packets::AzaleaWrite;
-
-#[derive(Clone, Debug, ServerboundGamePacket)]
+#[derive(Clone, Debug, PartialEq, ServerboundGamePacket)]
 pub struct ServerboundSetCommandBlock {
     pub pos: BlockPos,
     pub command: String,
@@ -17,20 +15,20 @@ pub struct ServerboundSetCommandBlock {
     pub automatic: bool,
 }
 
-#[derive(AzBuf, Clone, Copy, Debug)]
+#[derive(AzBuf, Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
     Sequence = 0,
     Auto = 1,
     Redstone = 2,
 }
 
-impl AzaleaRead for ServerboundSetCommandBlock {
+impl AzBuf for ServerboundSetCommandBlock {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let pos = BlockPos::azalea_read(buf)?;
         let command = String::azalea_read(buf)?;
         let mode = Mode::azalea_read(buf)?;
 
-        let set = FixedBitSet::<{ 3_usize.div_ceil(8) }>::azalea_read(buf)?;
+        let set = FixedBitSet::<3>::azalea_read(buf)?;
         Ok(Self {
             pos,
             command,
@@ -40,15 +38,12 @@ impl AzaleaRead for ServerboundSetCommandBlock {
             automatic: set.index(2),
         })
     }
-}
-
-impl AzaleaWrite for ServerboundSetCommandBlock {
-    fn azalea_write(&self, buf: &mut impl std::io::Write) -> Result<(), std::io::Error> {
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         self.pos.azalea_write(buf)?;
         self.command.azalea_write(buf)?;
         self.mode.azalea_write(buf)?;
 
-        let mut set = FixedBitSet::<{ 3_usize.div_ceil(8) }>::new();
+        let mut set = FixedBitSet::<3>::new();
         if self.track_output {
             set.set(0);
         }

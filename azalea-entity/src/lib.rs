@@ -1,65 +1,68 @@
+#![doc = include_str!("../README.md")]
 #![allow(clippy::derived_hash_with_manual_eq)]
 
 pub mod attributes;
 mod data;
-mod dimensions;
+pub mod dimensions;
 mod effects;
-mod enchantments;
+pub mod inventory;
+#[cfg(feature = "bevy_ecs")]
 pub mod metadata;
 pub mod mining;
 pub mod particle;
+#[cfg(feature = "bevy_ecs")]
 mod plugin;
 pub mod vec_delta_codec;
 
 use std::{
-    fmt::Debug,
+    f64::consts::PI,
+    fmt::{self, Debug},
     hash::{Hash, Hasher},
 };
 
 pub use attributes::Attributes;
-use azalea_block::BlockState;
+use azalea_block::fluid_state::FluidKind;
 use azalea_buf::AzBuf;
 use azalea_core::{
-    aabb::AABB,
+    aabb::Aabb,
     math,
     position::{BlockPos, ChunkPos, Vec3},
-    resource_location::ResourceLocation,
 };
-use azalea_world::{ChunkStorage, InstanceName};
-use bevy_ecs::{bundle::Bundle, component::Component};
+use azalea_registry::builtin::EntityKind;
 pub use data::*;
 use derive_more::{Deref, DerefMut};
-pub use dimensions::EntityDimensions;
-use plugin::indexing::EntityChunkPos;
+pub use effects::{ActiveEffects, MobEffectData};
 use uuid::Uuid;
 use vec_delta_codec::VecDeltaCodec;
 
 use self::attributes::AttributeInstance;
+use crate::dimensions::EntityDimensions;
+#[cfg(feature = "bevy_ecs")]
 pub use crate::plugin::*;
 
 pub fn move_relative(
     physics: &mut Physics,
-    direction: &LookDirection,
+    direction: LookDirection,
     speed: f32,
-    acceleration: &Vec3,
+    acceleration: Vec3,
 ) {
     let input_vector = input_vector(direction, speed, acceleration);
     physics.velocity += input_vector;
 }
 
-pub fn input_vector(direction: &LookDirection, speed: f32, acceleration: &Vec3) -> Vec3 {
+pub fn input_vector(direction: LookDirection, speed: f32, acceleration: Vec3) -> Vec3 {
     let distance = acceleration.length_squared();
-    if distance < 1.0E-7 {
-        return Vec3::default();
+    if distance < 1.0e-7 {
+        return Vec3::ZERO;
     }
-    let acceleration = if distance > 1.0 {
+    let acceleration = if distance > 1. {
         acceleration.normalize()
     } else {
-        *acceleration
+        acceleration
     }
     .scale(speed as f64);
-    let y_rot = math::sin(direction.y_rot * 0.017453292f32);
-    let x_rot = math::cos(direction.y_rot * 0.017453292f32);
+    let y_rot = math::sin(direction.y_rot * (PI / 180.) as f32);
+    let x_rot = math::cos(direction.y_rot * (PI / 180.) as f32);
     Vec3 {
         x: acceleration.x * (x_rot as f64) - acceleration.z * (y_rot as f64),
         y: acceleration.y,
@@ -67,7 +70,7 @@ pub fn input_vector(direction: &LookDirection, speed: f32, acceleration: &Vec3) 
     }
 }
 
-pub fn view_vector(look_direction: &LookDirection) -> Vec3 {
+pub fn view_vector(look_direction: LookDirection) -> Vec3 {
     let x_rot = look_direction.x_rot * 0.017453292;
     let y_rot = -look_direction.y_rot * 0.017453292;
     let y_rot_cos = math::cos(y_rot);
@@ -81,51 +84,12 @@ pub fn view_vector(look_direction: &LookDirection) -> Vec3 {
     }
 }
 
-/// Get the position of the block below the entity, but a little lower.
-pub fn on_pos_legacy(chunk_storage: &ChunkStorage, position: &Position) -> BlockPos {
-    on_pos(0.2, chunk_storage, position)
-}
-
-// int x = Mth.floor(this.position.x);
-// int y = Mth.floor(this.position.y - (double)var1);
-// int z = Mth.floor(this.position.z);
-// BlockPos var5 = new BlockPos(x, y, z);
-// if (this.level.getBlockState(var5).isAir()) {
-//    BlockPos var6 = var5.below();
-//    BlockState var7 = this.level.getBlockState(var6);
-//    if (var7.is(BlockTags.FENCES) || var7.is(BlockTags.WALLS) ||
-// var7.getBlock() instanceof FenceGateBlock) {       return var6;
-//    }
-// }
-// return var5;
-pub fn on_pos(offset: f32, chunk_storage: &ChunkStorage, pos: &Position) -> BlockPos {
-    let x = pos.x.floor() as i32;
-    let y = (pos.y - offset as f64).floor() as i32;
-    let z = pos.z.floor() as i32;
-    let pos = BlockPos { x, y, z };
-
-    // TODO: check if block below is a fence, wall, or fence gate
-    let block_pos = pos.down(1);
-    let block_state = chunk_storage.get_block_state(&block_pos);
-    if block_state == Some(BlockState::AIR) {
-        let block_pos_below = block_pos.down(1);
-        let block_state_below = chunk_storage.get_block_state(&block_pos_below);
-        if let Some(_block_state_below) = block_state_below {
-            // if block_state_below.is_fence()
-            //     || block_state_below.is_wall()
-            //     || block_state_below.is_fence_gate()
-            // {
-            //     return block_pos_below;
-            // }
-        }
-    }
-
-    pos
-}
-
-/// The Minecraft UUID of the entity. For players, this is their actual player
-/// UUID, and for other entities it's just random.
-#[derive(Component, Deref, DerefMut, Clone, Copy, Default)]
+/// The Minecraft UUID of the entity.
+///
+/// For players, this is their actual player UUID, and for other entities it's
+/// just random.
+#[cfg_attr(feature = "bevy_ecs", derive(bevy_ecs::component::Component))]
+#[derive(Clone, Copy, Default, Deref, DerefMut, PartialEq)]
 pub struct EntityUuid(Uuid);
 impl EntityUuid {
     pub fn new(uuid: Uuid) -> Self {
@@ -133,16 +97,20 @@ impl EntityUuid {
     }
 }
 impl Debug for EntityUuid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         (self.0).fmt(f)
     }
 }
 
 /// The position of the entity right now.
 ///
-/// You are free to change this; there's systems that update the indexes
-/// automatically.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Deref, DerefMut)]
+/// If this is being used as an ECS component then you are free to modify it,
+/// because there are systems that will update the indexes automatically.
+///
+/// Its value is set to a default of [`Vec3::ZERO`] when it receives the login
+/// packet, its true position may be set ticks later.
+#[cfg_attr(feature = "bevy_ecs", derive(bevy_ecs::component::Component))]
+#[derive(Clone, Copy, Debug, Default, Deref, DerefMut, PartialEq)]
 pub struct Position(Vec3);
 impl Position {
     pub fn new(pos: Vec3) -> Self {
@@ -175,55 +143,95 @@ impl From<&Position> for BlockPos {
     }
 }
 
-/// The second most recent position of the entity that was sent over the
-/// network. This is currently only updated for our own local player entities.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Deref, DerefMut)]
-pub struct LastSentPosition(Vec3);
-impl From<&LastSentPosition> for Vec3 {
-    fn from(value: &LastSentPosition) -> Self {
-        value.0
-    }
-}
-impl From<LastSentPosition> for ChunkPos {
-    fn from(value: LastSentPosition) -> Self {
-        ChunkPos::from(&value.0)
-    }
-}
-impl From<LastSentPosition> for BlockPos {
-    fn from(value: LastSentPosition) -> Self {
-        BlockPos::from(&value.0)
-    }
-}
-impl From<&LastSentPosition> for ChunkPos {
-    fn from(value: &LastSentPosition) -> Self {
-        ChunkPos::from(value.0)
-    }
-}
-impl From<&LastSentPosition> for BlockPos {
-    fn from(value: &LastSentPosition) -> Self {
-        BlockPos::from(value.0)
-    }
-}
-
-/// A component for entities that can jump.
+/// The direction that an entity is looking, in degrees.
 ///
-/// If this is true, the entity will try to jump every tick. (It's equivalent to
-/// the space key being held in vanilla.)
-#[derive(Debug, Component, Copy, Clone, Deref, DerefMut, Default)]
-pub struct Jumping(bool);
-
-/// A component that contains the direction an entity is looking.
-#[derive(Debug, Component, Copy, Clone, Default, PartialEq, AzBuf)]
+/// To avoid flagging anticheats, consider using [`Self::update`] when updating
+/// the values of this struct.
+#[cfg_attr(feature = "bevy_ecs", derive(bevy_ecs::component::Component))]
+#[derive(AzBuf, Clone, Copy, Debug, Default, PartialEq)]
 pub struct LookDirection {
-    /// Left and right. Aka yaw.
-    pub y_rot: f32,
-    /// Up and down. Aka pitch.
-    pub x_rot: f32,
+    /// Left and right. AKA yaw. In degrees.
+    y_rot: f32,
+    /// Up and down. AKA pitch. In degrees.
+    x_rot: f32,
 }
 
 impl LookDirection {
+    /// Create a new look direction and clamp the `x_rot` to the allowed values.
     pub fn new(y_rot: f32, x_rot: f32) -> Self {
-        Self { y_rot, x_rot }
+        Self { y_rot, x_rot }.clamped()
+    }
+    /// Returns yaw (left and right) in degrees.
+    ///
+    /// Minecraft allows this to go outside of ±360°, so it won't necessarily be
+    /// in any range.
+    pub fn y_rot(&self) -> f32 {
+        self.y_rot
+    }
+    /// Returns pitch (up and down) in degrees.
+    ///
+    /// Clamped to ±90°.
+    pub fn x_rot(&self) -> f32 {
+        self.x_rot
+    }
+
+    /// Update this look direction to the new value.
+    ///
+    /// This handles relative rotations correctly and with the default Minecraft
+    /// sensitivity to avoid triggering anticheats.
+    pub fn update(&mut self, new: LookDirection) {
+        self.update_with_sensitivity(new, 1.);
+    }
+    /// Update the `y_rot` to the given value, in degrees.
+    ///
+    /// This is a shortcut for [`Self::update`] while keeping the `x_rot` the
+    /// same.
+    pub fn update_y_rot(&mut self, new_y_rot: f32) {
+        self.update(LookDirection {
+            y_rot: new_y_rot,
+            x_rot: self.x_rot,
+        });
+    }
+    /// Update the `x_rot` to the given value, in degrees.
+    ///
+    /// This is a shortcut for [`Self::update`] while keeping the `y_rot` the
+    /// same.
+    pub fn update_x_rot(&mut self, new_x_rot: f32) {
+        self.update(LookDirection {
+            y_rot: self.y_rot,
+            x_rot: new_x_rot,
+        });
+    }
+
+    /// Update this look direction to the new value, using the given
+    /// sensitivity value.
+    ///
+    /// Consider using [`Self::update`] instead, which uses 1.0 as the
+    /// sensitivity (equivalent to 100% sensitivity in Minecraft).
+    pub fn update_with_sensitivity(&mut self, new: LookDirection, sensitivity: f32) {
+        let mut delta_y_rot = new.y_rot.rem_euclid(360.) - self.y_rot.rem_euclid(360.);
+        let delta_x_rot = new.x_rot - self.x_rot;
+
+        if delta_y_rot > 180. {
+            delta_y_rot -= 360.;
+        } else if delta_y_rot < -180. {
+            delta_y_rot += 360.;
+        }
+
+        let sensitivity = sensitivity * 0.15;
+        let delta_y_rot = (delta_y_rot / sensitivity).round() * sensitivity;
+        let delta_x_rot = (delta_x_rot / sensitivity).round() * sensitivity;
+
+        self.y_rot += delta_y_rot;
+        self.x_rot += delta_x_rot;
+    }
+
+    /// Force the [`Self::x_rot`] to be between -90 and 90 degrees, and return
+    /// the new look direction.
+    #[must_use]
+    pub fn clamped(mut self) -> Self {
+        self.x_rot = self.x_rot.clamp(-90., 90.);
+        self
     }
 }
 
@@ -248,57 +256,92 @@ impl Eq for LookDirection {}
 
 /// The physics data relating to the entity, such as position, velocity, and
 /// bounding box.
-#[derive(Debug, Component, Clone, Default)]
+#[cfg_attr(feature = "bevy_ecs", derive(bevy_ecs::component::Component))]
+#[derive(Clone, Debug, Default)]
 pub struct Physics {
-    /// How fast the entity is moving.
+    /// How fast the entity is moving. Sometimes referred to as the delta
+    /// movement.
+    ///
+    /// Note that our Y velocity will be approximately -0.0784 when we're on the
+    /// ground due to how Minecraft applies gravity.
     pub velocity: Vec3,
+    pub vec_delta_codec: VecDeltaCodec,
 
-    /// X acceleration.
-    pub xxa: f32,
-    /// Y acceleration.
-    pub yya: f32,
-    /// Z acceleration.
-    pub zza: f32,
+    /// The position of the entity before it moved this tick.
+    ///
+    /// This is set immediately before physics is done.
+    pub old_position: Vec3,
+
+    /// The acceleration here is the force that will be attempted to be added to
+    /// the entity's velocity next tick.
+    ///
+    /// You should typically not set this yourself, since it's controlled by how
+    /// the entity is trying to move.
+    pub x_acceleration: f32,
+    pub y_acceleration: f32,
+    pub z_acceleration: f32,
 
     on_ground: bool,
     last_on_ground: bool,
 
-    pub vec_delta_codec: VecDeltaCodec,
+    /// The number of ticks until we jump again, if the jump key is being held.
+    ///
+    /// This must be 0 for us to be able to jump. Sets to 10 when we do a jump
+    /// and sets to 0 if we're not trying to jump.
+    pub no_jump_delay: u32,
 
-    /// The width and height of the entity.
-    pub dimensions: EntityDimensions,
-    /// The bounding box of the entity. This is more than just width and height,
-    /// unlike dimensions.
-    pub bounding_box: AABB,
+    /// The bounding box of the entity.
+    ///
+    /// This is more than just width and height, unlike dimensions.
+    pub bounding_box: Aabb,
 
     pub has_impulse: bool,
 
     pub horizontal_collision: bool,
-    // pub minor_horizontal_collision: bool,
+    // TODO: implement minor_horizontal_collision
+    pub minor_horizontal_collision: bool,
     pub vertical_collision: bool,
+
+    pub water_fluid_height: f64,
+    pub lava_fluid_height: f64,
+    pub was_touching_water: bool,
+
+    pub fall_distance: f64,
+    // TODO: implement remaining_fire_ticks
+    pub remaining_fire_ticks: i32,
 }
 
 impl Physics {
-    pub fn new(dimensions: EntityDimensions, pos: Vec3) -> Self {
+    pub fn new(dimensions: &EntityDimensions, pos: Vec3) -> Self {
         Self {
-            velocity: Vec3::default(),
+            velocity: Vec3::ZERO,
+            vec_delta_codec: VecDeltaCodec::new(pos),
 
-            xxa: 0.,
-            yya: 0.,
-            zza: 0.,
+            old_position: pos,
+
+            x_acceleration: 0.,
+            y_acceleration: 0.,
+            z_acceleration: 0.,
 
             on_ground: false,
             last_on_ground: false,
 
+            no_jump_delay: 0,
+
             bounding_box: dimensions.make_bounding_box(pos),
-            dimensions,
 
             has_impulse: false,
 
             horizontal_collision: false,
+            minor_horizontal_collision: false,
             vertical_collision: false,
 
-            vec_delta_codec: VecDeltaCodec::new(pos),
+            water_fluid_height: 0.,
+            lava_fluid_height: 0.,
+            was_touching_water: false,
+
+            fall_distance: 0.,
+            remaining_fire_ticks: 0,
         }
     }
 
@@ -321,136 +364,65 @@ impl Physics {
     pub fn set_last_on_ground(&mut self, last_on_ground: bool) {
         self.last_on_ground = last_on_ground;
     }
-}
 
-/// Marker component for entities that are dead.
-///
-/// "Dead" means that the entity has 0 health.
-#[derive(Component, Copy, Clone, Default)]
-pub struct Dead;
+    pub fn reset_fall_distance(&mut self) {
+        self.fall_distance = 0.;
+    }
+    pub fn clear_fire(&mut self) {
+        self.remaining_fire_ticks = 0;
+    }
 
-/// A component that contains the offset of the entity's eyes from the entity
-/// coordinates.
-///
-/// This is used to calculate the camera position for players, when spectating
-/// an entity, and when raycasting from the entity.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Deref, DerefMut)]
-pub struct EyeHeight(f32);
-impl EyeHeight {
-    pub fn new(height: f32) -> Self {
-        Self(height)
+    pub fn is_in_water(&self) -> bool {
+        self.was_touching_water
     }
-}
-impl From<EyeHeight> for f32 {
-    fn from(value: EyeHeight) -> Self {
-        value.0
+    pub fn is_in_lava(&self) -> bool {
+        // TODO: also check `!this.firstTick &&`
+        self.lava_fluid_height > 0.
     }
-}
-impl From<EyeHeight> for f64 {
-    fn from(value: EyeHeight) -> Self {
-        value.0 as f64
-    }
-}
-impl From<&EyeHeight> for f32 {
-    fn from(value: &EyeHeight) -> Self {
-        value.0
-    }
-}
-impl From<&EyeHeight> for f64 {
-    fn from(value: &EyeHeight) -> Self {
-        value.0 as f64
+
+    pub fn set_old_pos(&mut self, pos: Position) {
+        self.old_position = *pos;
     }
 }
 
-/// A component NewType for [`azalea_registry::EntityKind`].
-///
-/// Most of the time, you should be using `azalea_registry::EntityKind`
-/// directly instead.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Deref)]
-pub struct EntityKind(pub azalea_registry::EntityKind);
-
-/// A bundle of components that every entity has. This doesn't contain metadata,
-/// that has to be added separately.
-#[derive(Bundle)]
-pub struct EntityBundle {
-    pub kind: EntityKind,
-    pub uuid: EntityUuid,
-    pub world_name: InstanceName,
-    pub position: Position,
-    pub last_sent_position: LastSentPosition,
-
-    pub chunk_pos: EntityChunkPos,
-
-    pub physics: Physics,
-    pub direction: LookDirection,
-    pub eye_height: EyeHeight,
-    pub attributes: Attributes,
-    pub jumping: Jumping,
-    pub fluid_on_eyes: FluidOnEyes,
-    pub on_climbable: OnClimbable,
-}
-
-impl EntityBundle {
-    pub fn new(
-        uuid: Uuid,
-        pos: Vec3,
-        kind: azalea_registry::EntityKind,
-        world_name: ResourceLocation,
-    ) -> Self {
-        // TODO: get correct entity dimensions by having them codegen'd somewhere
-        let dimensions = EntityDimensions {
-            width: 0.6,
-            height: 1.8,
-        };
-        let eye_height = dimensions.height * 0.85;
-
-        Self {
-            kind: EntityKind(kind),
-            uuid: EntityUuid(uuid),
-            world_name: InstanceName(world_name),
-            position: Position(pos),
-            chunk_pos: EntityChunkPos(ChunkPos::from(&pos)),
-            last_sent_position: LastSentPosition(pos),
-            physics: Physics::new(dimensions, pos),
-            eye_height: EyeHeight(eye_height),
-            direction: LookDirection::default(),
-
-            attributes: Attributes {
-                // TODO: do the correct defaults for everything, some
-                // entities have different defaults
-                speed: AttributeInstance::new(0.1),
-                attack_speed: AttributeInstance::new(4.0),
-            },
-
-            jumping: Jumping(false),
-            fluid_on_eyes: FluidOnEyes(azalea_registry::Fluid::Empty),
-            on_climbable: OnClimbable(false),
+impl Attributes {
+    pub fn new(_entity_kind: EntityKind) -> Self {
+        // TODO: do the correct defaults for everything, some
+        // entities have different defaults
+        Attributes {
+            movement_speed: AttributeInstance::new(0.1f32 as f64),
+            sneaking_speed: AttributeInstance::new(0.3),
+            attack_speed: AttributeInstance::new(4.0),
+            water_movement_efficiency: AttributeInstance::new(0.0),
+            mining_efficiency: AttributeInstance::new(0.0),
+            block_interaction_range: AttributeInstance::new(4.5),
+            entity_interaction_range: AttributeInstance::new(3.0),
+            step_height: AttributeInstance::new(0.6),
         }
     }
 }
 
-/// A bundle of the components that are always present for a player.
-#[derive(Bundle)]
-pub struct PlayerBundle {
-    pub entity: EntityBundle,
-    pub metadata: metadata::PlayerMetadataBundle,
-}
-
-/// A marker component that signifies that this entity is "local" and shouldn't
-/// be updated by other clients.
+/// The abilities that a player has, such as flying or being able to instantly
+/// break blocks.
 ///
-/// If this is for a client then all of our clients will have this.
-#[derive(Component, Clone)]
-pub struct LocalEntity;
+/// This should only be present on local players.
+#[cfg_attr(feature = "bevy_ecs", derive(bevy_ecs::component::Component))]
+#[derive(Clone, Debug, Default)]
+pub struct PlayerAbilities {
+    pub invulnerable: bool,
+    pub flying: bool,
+    pub can_fly: bool,
+    /// Whether the player can instantly break blocks and can duplicate blocks
+    /// in their inventory.
+    pub instant_break: bool,
 
-#[derive(Component, Clone, Debug, PartialEq, Deref, DerefMut)]
-pub struct FluidOnEyes(azalea_registry::Fluid);
-
-impl FluidOnEyes {
-    pub fn new(fluid: azalea_registry::Fluid) -> Self {
-        Self(fluid)
-    }
+    pub flying_speed: f32,
+    /// Used for the fov
+    pub walking_speed: f32,
 }
 
-#[derive(Component, Clone, Debug, PartialEq, Deref, DerefMut)]
-pub struct OnClimbable(bool);
+/// The type of fluid that is at an entity's eye position, while also accounting
+/// for fluid height.
+#[cfg_attr(feature = "bevy_ecs", derive(bevy_ecs::component::Component))]
+#[derive(Clone, Copy, Debug, Deref, DerefMut, PartialEq)]
+pub struct FluidOnEyes(FluidKind);

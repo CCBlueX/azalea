@@ -1,10 +1,10 @@
 use std::{
-    collections::HashMap,
-    io::{Cursor, Write},
+    io::{self, Cursor, Write},
+    sync::Arc,
 };
 
-use azalea_auth::game_profile::{GameProfile, ProfilePropertyValue};
-use azalea_buf::{AzBuf, AzaleaRead, AzaleaReadVar, AzaleaWrite, AzaleaWriteVar, BufReadError};
+use azalea_auth::game_profile::{GameProfile, GameProfileProperties};
+use azalea_buf::{AzBuf, AzBufVar, BufReadError};
 use azalea_chat::FormattedText;
 use azalea_core::{bitset::FixedBitSet, game_type::GameMode};
 use azalea_protocol_macros::ClientboundGamePacket;
@@ -12,61 +12,61 @@ use uuid::Uuid;
 
 use super::s_chat_session_update::RemoteChatSessionData;
 
-#[derive(Clone, Debug, ClientboundGamePacket)]
+#[derive(ClientboundGamePacket, Clone, Debug, PartialEq)]
 pub struct ClientboundPlayerInfoUpdate {
     pub actions: ActionEnumSet,
     pub entries: Vec<PlayerInfoEntry>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayerInfoEntry {
     pub profile: GameProfile,
     pub listed: bool,
     pub latency: i32,
     pub game_mode: GameMode,
-    pub display_name: Option<FormattedText>,
+    pub display_name: Option<Box<FormattedText>>,
     pub list_order: i32,
     pub update_hat: bool,
     pub chat_session: Option<RemoteChatSessionData>,
 }
 
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug)]
 pub struct AddPlayerAction {
     pub name: String,
-    pub properties: HashMap<String, ProfilePropertyValue>,
+    pub properties: GameProfileProperties,
 }
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug)]
 pub struct InitializeChatAction {
     pub chat_session: Option<RemoteChatSessionData>,
 }
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug)]
 pub struct UpdateGameModeAction {
     pub game_mode: GameMode,
 }
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug)]
 pub struct UpdateListedAction {
     pub listed: bool,
 }
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug)]
 pub struct UpdateLatencyAction {
     #[var]
     pub latency: i32,
 }
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug)]
 pub struct UpdateDisplayNameAction {
-    pub display_name: Option<FormattedText>,
+    pub display_name: Option<Box<FormattedText>>,
 }
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug)]
 pub struct UpdateHatAction {
     pub update_hat: bool,
 }
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug)]
 pub struct UpdateListOrderAction {
     #[var]
     pub list_order: i32,
 }
 
-impl AzaleaRead for ClientboundPlayerInfoUpdate {
+impl AzBuf for ClientboundPlayerInfoUpdate {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let actions = ActionEnumSet::azalea_read(buf)?;
         let mut entries = Vec::new();
@@ -80,7 +80,7 @@ impl AzaleaRead for ClientboundPlayerInfoUpdate {
             if actions.add_player {
                 let action = AddPlayerAction::azalea_read(buf)?;
                 entry.profile.name = action.name;
-                entry.profile.properties = action.properties;
+                entry.profile.properties = Arc::new(action.properties);
             }
             if actions.initialize_chat {
                 let action = InitializeChatAction::azalea_read(buf)?;
@@ -116,10 +116,7 @@ impl AzaleaRead for ClientboundPlayerInfoUpdate {
 
         Ok(ClientboundPlayerInfoUpdate { actions, entries })
     }
-}
-
-impl AzaleaWrite for ClientboundPlayerInfoUpdate {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         self.actions.azalea_write(buf)?;
 
         (self.entries.len() as u32).azalea_write_var(buf)?;
@@ -129,7 +126,7 @@ impl AzaleaWrite for ClientboundPlayerInfoUpdate {
             if self.actions.add_player {
                 AddPlayerAction {
                     name: entry.profile.name.clone(),
-                    properties: entry.profile.properties.clone(),
+                    properties: (*entry.profile.properties).clone(),
                 }
                 .azalea_write(buf)?;
             }
@@ -169,7 +166,7 @@ impl AzaleaWrite for ClientboundPlayerInfoUpdate {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionEnumSet {
     pub add_player: bool,
     pub initialize_chat: bool,
@@ -181,9 +178,9 @@ pub struct ActionEnumSet {
     pub update_list_order: bool,
 }
 
-impl AzaleaRead for ActionEnumSet {
+impl AzBuf for ActionEnumSet {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let set = FixedBitSet::<{ 7_usize.div_ceil(8) }>::azalea_read(buf)?;
+        let set = FixedBitSet::<7>::azalea_read(buf)?;
         Ok(ActionEnumSet {
             add_player: set.index(0),
             initialize_chat: set.index(1),
@@ -195,11 +192,8 @@ impl AzaleaRead for ActionEnumSet {
             update_list_order: set.index(7),
         })
     }
-}
-
-impl AzaleaWrite for ActionEnumSet {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
-        let mut set = FixedBitSet::<{ 7_usize.div_ceil(8) }>::new();
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
+        let mut set = FixedBitSet::<7>::new();
         if self.add_player {
             set.set(0);
         }

@@ -4,5 +4,7 @@ use bevy_ecs::schedule::ScheduleLabel;
 ///
 /// Many client systems run on this schedule, the most important one being
 /// physics.
-#[derive(ScheduleLabel, Hash, Copy, Clone, Debug, Default, Eq, PartialEq)]
+///
+/// This schedule runs either zero or one times after every Bevy `Update`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, ScheduleLabel)]
 pub struct GameTick;

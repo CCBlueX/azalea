@@ -1,252 +1,143 @@
 #![doc = include_str!("../README.md")]
-#![feature(trait_upcasting)]
 
 mod behavior;
+pub mod block_state;
+pub mod fluid_state;
 mod generated;
 mod range;
 
 use core::fmt::Debug;
-use std::{
-    any::Any,
-    io::{Cursor, Write},
-};
+use std::{any::Any, collections::HashMap, str::FromStr};
 
-use azalea_buf::{AzaleaRead, AzaleaReadVar, AzaleaWrite, AzaleaWriteVar, BufReadError};
+use azalea_registry::builtin::BlockKind;
 pub use behavior::BlockBehavior;
+// re-exported for convenience
+pub use block_state::BlockState;
 pub use generated::{blocks, properties};
 pub use range::BlockStates;
 
-pub trait Block: Debug + Any {
+pub trait BlockTrait: Debug + Any {
     fn behavior(&self) -> BlockBehavior;
-    /// Get the Minecraft ID for this block. For example `stone` or
-    /// `grass_block`.
+    /// Get the Minecraft string ID for this block.
+    ///
+    /// For example, `stone` or `grass_block`.
     fn id(&self) -> &'static str;
-    /// Convert the block to a block state. This is lossless, as the block
-    /// contains all the state data.
+    /// Convert the block struct to a [`BlockState`].
+    ///
+    /// This is a lossless conversion, as [`BlockState`] also contains state
+    /// data.
     fn as_block_state(&self) -> BlockState;
-    /// Convert the block to an [`azalea_registry::Block`]. This is lossy, as
-    /// `azalea_registry::Block` doesn't contain any state data.
-    fn as_registry_block(&self) -> azalea_registry::Block;
+    /// Convert the block struct to a [`BlockKind`].
+    ///
+    /// This is a lossy conversion, as [`BlockKind`] doesn't contain any state
+    /// data.
+    fn as_registry_block(&self) -> BlockKind;
+
+    /// Returns a map of property names on this block to their values as
+    /// strings.
+    ///
+    /// Consider using [`Self::get_property`] if you only need a single
+    /// property.
+    fn property_map(&self) -> HashMap<&'static str, &'static str>;
+    /// Get a property's value as a string by its name, or `None` if the block
+    /// has no property with that name.
+    ///
+    /// To get all properties, you may use [`Self::property_map`].
+    ///
+    /// To set a property, use [`Self::set_property`].
+    fn get_property(&self, name: &str) -> Option<&'static str>;
+    /// Update a property on this block, with the name and value being strings.
+    ///
+    /// Returns `Ok(())`, if the property name and value are valid, otherwise it
+    /// returns `Err(InvalidPropertyError)`.
+    ///
+    /// To get a property, use [`Self::get_property`].
+    fn set_property(&mut self, name: &str, new_value: &str) -> Result<(), InvalidPropertyError>;
 }
-impl dyn Block {
-    pub fn downcast_ref<T: Block>(&self) -> Option<&T> {
+
+#[derive(Debug)]
+pub struct InvalidPropertyError;
+
+impl dyn BlockTrait {
+    pub fn downcast_ref<T: BlockTrait>(&self) -> Option<&T> {
         (self as &dyn Any).downcast_ref::<T>()
     }
 }
 
-pub trait Property {
+pub trait Property: FromStr {
     type Value;
 
     fn try_from_block_state(state: BlockState) -> Option<Self::Value>;
-}
 
-/// The type that's used internally to represent a block state ID.
-///
-/// This should be either `u16` or `u32`. If you choose to modify it, you must
-/// also change it in `azalea-block-macros/src/lib.rs`.
-///
-/// This does not affect protocol serialization, it just allows you to make the
-/// internal type smaller if you want.
-pub type BlockStateIntegerRepr = u16;
-
-/// A representation of a state a block can be in.
-///
-/// For example, a stone block only has one state but each possible stair
-/// rotation is a different state.
-///
-/// Note that this type is internally either a `u16` or `u32`, depending on
-/// [`BlockStateIntegerRepr`].
-#[derive(Copy, Clone, PartialEq, Eq, Default, Hash)]
-pub struct BlockState {
-    /// The protocol ID for the block state. IDs may change every
-    /// version, so you shouldn't hard-code them or store them in databases.
-    pub id: BlockStateIntegerRepr,
-}
-
-impl BlockState {
-    pub const AIR: BlockState = BlockState { id: 0 };
-
-    #[inline]
-    pub fn is_valid_state(state_id: BlockStateIntegerRepr) -> bool {
-        state_id <= Self::MAX_STATE
-    }
-
-    /// Returns true if the block is air. This only checks for normal air, not
-    /// other types like cave air.
-    #[inline]
-    pub fn is_air(&self) -> bool {
-        self == &Self::AIR
-    }
-}
-
-impl TryFrom<u32> for BlockState {
-    type Error = ();
-
-    /// Safely converts a u32 state id to a block state.
-    fn try_from(state_id: u32) -> Result<Self, Self::Error> {
-        let state_id = state_id as BlockStateIntegerRepr;
-        if Self::is_valid_state(state_id) {
-            Ok(BlockState { id: state_id })
-        } else {
-            Err(())
-        }
-    }
-}
-impl TryFrom<u16> for BlockState {
-    type Error = ();
-
-    /// Safely converts a u16 state id to a block state.
-    fn try_from(state_id: u16) -> Result<Self, Self::Error> {
-        let state_id = state_id as BlockStateIntegerRepr;
-        if Self::is_valid_state(state_id) {
-            Ok(BlockState { id: state_id })
-        } else {
-            Err(())
-        }
-    }
-}
-
-impl AzaleaRead for BlockState {
-    fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let state_id = u32::azalea_read_var(buf)?;
-        Self::try_from(state_id).map_err(|_| BufReadError::UnexpectedEnumVariant {
-            id: state_id as i32,
-        })
-    }
-}
-impl AzaleaWrite for BlockState {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
-        u32::azalea_write_var(&(self.id as u32), buf)
-    }
-}
-
-impl std::fmt::Debug for BlockState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "BlockState(id: {}, {:?})",
-            self.id,
-            Box::<dyn Block>::from(*self)
-        )
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct FluidState {
-    pub fluid: azalea_registry::Fluid,
-    pub height: u8,
-}
-
-impl Default for FluidState {
-    fn default() -> Self {
-        Self {
-            fluid: azalea_registry::Fluid::Empty,
-            height: 0,
-        }
-    }
-}
-
-impl From<BlockState> for FluidState {
-    fn from(state: BlockState) -> Self {
-        if state
-            .property::<crate::properties::Waterlogged>()
-            .unwrap_or_default()
-        {
-            Self {
-                fluid: azalea_registry::Fluid::Water,
-                height: 15,
-            }
-        } else {
-            let block = Box::<dyn Block>::from(state);
-            if let Some(water) = block.downcast_ref::<crate::blocks::Water>() {
-                Self {
-                    fluid: azalea_registry::Fluid::Water,
-                    height: water.level as u8,
-                }
-            } else if let Some(lava) = block.downcast_ref::<crate::blocks::Lava>() {
-                Self {
-                    fluid: azalea_registry::Fluid::Lava,
-                    height: lava.level as u8,
-                }
-            } else {
-                Self {
-                    fluid: azalea_registry::Fluid::Empty,
-                    height: 0,
-                }
-            }
-        }
-    }
-}
-
-impl From<FluidState> for BlockState {
-    fn from(state: FluidState) -> Self {
-        match state.fluid {
-            azalea_registry::Fluid::Empty => BlockState::AIR,
-            azalea_registry::Fluid::Water | azalea_registry::Fluid::FlowingWater => {
-                BlockState::from(crate::blocks::Water {
-                    level: crate::properties::WaterLevel::from(
-                        state.height as BlockStateIntegerRepr,
-                    ),
-                })
-            }
-            azalea_registry::Fluid::Lava | azalea_registry::Fluid::FlowingLava => {
-                BlockState::from(crate::blocks::Lava {
-                    level: crate::properties::LavaLevel::from(
-                        state.height as BlockStateIntegerRepr,
-                    ),
-                })
-            }
-        }
-    }
-}
-
-impl From<BlockState> for azalea_registry::Block {
-    fn from(value: BlockState) -> Self {
-        Box::<dyn Block>::from(value).as_registry_block()
-    }
+    /// Convert the value of the property to a string, like "x" or "true".
+    fn to_static_str(&self) -> &'static str;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::BlockTrait;
 
     #[test]
-    fn test_from_u32() {
-        assert_eq!(
-            BlockState::try_from(0 as BlockStateIntegerRepr).unwrap(),
-            BlockState::AIR
-        );
-
-        assert!(BlockState::try_from(BlockState::MAX_STATE).is_ok());
-        assert!(BlockState::try_from(BlockState::MAX_STATE + 1).is_err());
+    pub fn roundtrip_block_state() {
+        let block = crate::blocks::OakTrapdoor {
+            facing: crate::properties::FacingCardinal::East,
+            half: crate::properties::TopBottom::Bottom,
+            open: true,
+            powered: false,
+            waterlogged: false,
+        };
+        let block_state = block.as_block_state();
+        let block_from_state = Box::<dyn BlockTrait>::from(block_state);
+        let block_from_state = *block_from_state
+            .downcast_ref::<crate::blocks::OakTrapdoor>()
+            .unwrap();
+        assert_eq!(block, block_from_state);
     }
 
     #[test]
-    fn test_from_blockstate() {
-        let block: Box<dyn Block> = Box::<dyn Block>::from(BlockState::AIR);
-        assert_eq!(block.id(), "air");
+    pub fn test_property_map() {
+        let block = crate::blocks::OakTrapdoor {
+            facing: crate::properties::FacingCardinal::East,
+            half: crate::properties::TopBottom::Bottom,
+            open: true,
+            powered: false,
+            waterlogged: false,
+        };
 
-        let block: Box<dyn Block> =
-            Box::<dyn Block>::from(BlockState::from(azalea_registry::Block::FloweringAzalea));
-        assert_eq!(block.id(), "flowering_azalea");
+        let property_map = block.property_map();
+
+        assert_eq!(property_map.len(), 5);
+        assert_eq!(property_map.get("facing"), Some(&"east"));
+        assert_eq!(property_map.get("half"), Some(&"bottom"));
+        assert_eq!(property_map.get("open"), Some(&"true"));
+        assert_eq!(property_map.get("powered"), Some(&"false"));
+        assert_eq!(property_map.get("waterlogged"), Some(&"false"));
     }
 
     #[test]
-    fn test_debug_blockstate() {
-        let formatted = format!(
-            "{:?}",
-            BlockState::from(azalea_registry::Block::FloweringAzalea)
-        );
-        assert!(formatted.ends_with(", FloweringAzalea)"), "{}", formatted);
+    pub fn test_integer_properties() {
+        // Test with oak sapling that has an integer-like stage property
+        let sapling_stage_0 = crate::blocks::OakSapling {
+            stage: crate::properties::OakSaplingStage::_0,
+        };
 
-        let formatted = format!(
-            "{:?}",
-            BlockState::from(azalea_registry::Block::BigDripleafStem)
-        );
-        assert!(
-            formatted.ends_with(", BigDripleafStem { facing: North, waterlogged: false })"),
-            "{}",
-            formatted
-        );
+        let sapling_stage_1 = crate::blocks::OakSapling {
+            stage: crate::properties::OakSaplingStage::_1,
+        };
+
+        // Test stage 0
+        let properties_0 = sapling_stage_0.property_map();
+        assert_eq!(properties_0.len(), 1);
+        assert_eq!(properties_0.get("stage"), Some(&"0"));
+        assert_eq!(sapling_stage_0.get_property("stage"), Some("0"));
+
+        // Test stage 1
+        let properties_1 = sapling_stage_1.property_map();
+        assert_eq!(properties_1.len(), 1);
+        assert_eq!(properties_1.get("stage"), Some(&"1"));
+        assert_eq!(sapling_stage_1.get_property("stage"), Some("1"));
+
+        // Test non-existent property
+        assert_eq!(sapling_stage_0.get_property("nonexistent"), None);
     }
 }

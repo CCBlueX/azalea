@@ -1,29 +1,35 @@
 //! Cache auth information
 
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    io,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    fs::{self, File},
+    io::{AsyncReadExt, AsyncWriteExt},
+};
 use tracing::{debug, trace};
 
 #[derive(Debug, Error)]
 pub enum CacheError {
     #[error("Failed to read cache file: {0}")]
-    Read(std::io::Error),
+    Read(io::Error),
     #[error("Failed to write cache file: {0}")]
-    Write(std::io::Error),
+    Write(io::Error),
     #[error("Failed to create cache file directory: {0}")]
-    MkDir(std::io::Error),
+    MkDir(io::Error),
     #[error("Failed to parse cache file: {0}")]
     Parse(serde_json::Error),
 }
 
-#[derive(Deserialize, Serialize, Debug)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct CachedAccount {
-    pub email: String,
+    #[serde(alias = "email")]
+    pub cache_key: String,
     /// Microsoft auth
     pub msa: ExpiringValue<crate::auth::AccessTokenResponse>,
     /// Xbox Live auth
@@ -34,7 +40,7 @@ pub struct CachedAccount {
     pub profile: crate::auth::ProfileResponse,
 }
 
-#[derive(Deserialize, Serialize, Debug)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ExpiringValue<T> {
     /// Seconds since the UNIX epoch
     pub expires_at: u64,
@@ -94,7 +100,9 @@ async fn set_entire_cache(cache_file: &Path, cache: Vec<CachedAccount>) -> Resul
             "Making cache file parent directory at {}",
             cache_file_parent.to_string_lossy()
         );
-        std::fs::create_dir_all(cache_file_parent).map_err(CacheError::MkDir)?;
+        fs::create_dir_all(cache_file_parent)
+            .await
+            .map_err(CacheError::MkDir)?;
     }
     let mut cache_file = File::create(cache_file).await.map_err(CacheError::Write)?;
     let cache = serde_json::to_string_pretty(&cache).map_err(CacheError::Parse)?;
@@ -106,23 +114,23 @@ async fn set_entire_cache(cache_file: &Path, cache: Vec<CachedAccount>) -> Resul
     Ok(())
 }
 
-/// Gets cached data for the given email.
+/// Gets cached data for the given cache key.
 ///
-/// Technically it doesn't actually have to be an email since it's only the
-/// cache key. I considered using usernames or UUIDs as the cache key, but
-/// usernames change and no one has their UUID memorized.
-pub async fn get_account_in_cache(cache_file: &Path, email: &str) -> Option<CachedAccount> {
+/// As a convention, the cache key is usually the email of the account.
+pub async fn get_account_in_cache(cache_file: &Path, cache_key: &str) -> Option<CachedAccount> {
     let cache = get_entire_cache(cache_file).await.unwrap_or_default();
-    cache.into_iter().find(|account| account.email == email)
+    cache
+        .into_iter()
+        .find(|account| account.cache_key == cache_key)
 }
 
 pub async fn set_account_in_cache(
     cache_file: &Path,
-    email: &str,
+    cache_key: &str,
     account: CachedAccount,
 ) -> Result<(), CacheError> {
     let mut cache = get_entire_cache(cache_file).await.unwrap_or_default();
-    cache.retain(|account| account.email != email);
+    cache.retain(|account| account.cache_key != cache_key);
     cache.push(account);
     set_entire_cache(cache_file, cache).await
 }

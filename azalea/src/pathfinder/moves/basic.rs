@@ -1,13 +1,14 @@
 use std::f32::consts::SQRT_2;
 
+use azalea_block::{BlockState, properties};
 use azalea_client::{SprintDirection, WalkDirection};
 use azalea_core::{
     direction::CardinalDirection,
     position::{BlockPos, Vec3},
 };
 
-use super::{default_is_reached, Edge, ExecuteCtx, IsReachedCtx, MoveData, PathfinderCtx};
-use crate::pathfinder::{astar, costs::*, rel_block_pos::RelBlockPos};
+use super::{Edge, ExecuteCtx, IsReachedCtx, MoveData, PathfinderCtx, default_is_reached};
+use crate::pathfinder::{astar, costs::*, player_pos_to_block_pos, rel_block_pos::RelBlockPos};
 
 pub fn basic_move(ctx: &mut PathfinderCtx, node: RelBlockPos) {
     forward_move(ctx, node);
@@ -19,10 +20,17 @@ pub fn basic_move(ctx: &mut PathfinderCtx, node: RelBlockPos) {
 }
 
 fn forward_move(ctx: &mut PathfinderCtx, pos: RelBlockPos) {
+    let mut base_cost = SPRINT_ONE_BLOCK_COST;
+    // it's for us cheaper to have the water cost be applied when leaving the water
+    // rather than when entering
+    if ctx.world.is_block_water(pos.down(1)) {
+        base_cost = WALK_ONE_IN_WATER_COST;
+    }
+
     for dir in CardinalDirection::iter() {
         let offset = RelBlockPos::new(dir.x(), 0, dir.z());
 
-        let mut cost = SPRINT_ONE_BLOCK_COST;
+        let mut cost = base_cost;
 
         let break_cost = ctx.world.cost_for_standing(pos + offset, ctx.mining_cache);
         if break_cost == f32::INFINITY {
@@ -45,6 +53,7 @@ fn forward_move(ctx: &mut PathfinderCtx, pos: RelBlockPos) {
 
 fn execute_forward_move(mut ctx: ExecuteCtx) {
     let center = ctx.target.center();
+    ctx.jump_if_in_water();
 
     if ctx.mine_while_at_start(ctx.target.up(1)) {
         return;
@@ -58,7 +67,34 @@ fn execute_forward_move(mut ctx: ExecuteCtx) {
 }
 
 fn ascend_move(ctx: &mut PathfinderCtx, pos: RelBlockPos) {
+    // the block we're standing on must be solid (so we don't try to ascend from a
+    // bottom slab to a normal block in a way that's not possible)
+
+    let is_unusual_shape = !ctx.world.is_block_solid(pos.down(1));
+    let mut stair_facing = None;
+
+    if is_unusual_shape {
+        // this is potentially expensive but it's rare enough that it shouldn't matter
+        // much
+        let block_below = ctx.world.get_block_state(pos.down(1));
+
+        let Some(found_stair_facing) = validate_stair_and_get_facing(block_below) else {
+            // return if it's not a stair or it's not facing the right way (like, if it's
+            // upside down or something)
+            return;
+        };
+
+        stair_facing = Some(found_stair_facing);
+    }
+
     for dir in CardinalDirection::iter() {
+        if let Some(stair_facing) = stair_facing {
+            let expected_stair_facing = cardinal_direction_to_facing_property(dir);
+            if stair_facing != expected_stair_facing {
+                continue;
+            }
+        }
+
         let offset = RelBlockPos::new(dir.x(), 1, dir.z());
 
         let break_cost_1 = ctx
@@ -99,6 +135,8 @@ fn execute_ascend_move(mut ctx: ExecuteCtx) {
         ..
     } = ctx;
 
+    ctx.jump_if_in_water();
+
     if ctx.mine_while_at_start(start.up(2)) {
         return;
     }
@@ -117,15 +155,19 @@ fn execute_ascend_move(mut ctx: ExecuteCtx) {
     // these checks are to make sure we don't fall if our velocity is too high in
     // the wrong direction
 
-    let x_axis = (start.x - target.x).abs(); // either 0 or 1
-    let z_axis = (start.z - target.z).abs(); // either 0 or 1
+    let x_axis = target.x - start.x; // -1, 0, or 1
+    let z_axis = target.z - start.z; // -1, 0, or 1
 
-    let flat_distance_to_next = x_axis as f64 * (target_center.x - position.x)
-        + z_axis as f64 * (target_center.z - position.z);
-    let side_distance = z_axis as f64 * (target_center.x - position.x).abs()
-        + x_axis as f64 * (target_center.z - position.z).abs();
+    let x_axis_abs = x_axis.abs(); // either 0 or 1
+    let z_axis_abs = z_axis.abs(); // either 0 or 1
 
-    let lateral_motion = x_axis as f64 * physics.velocity.z + z_axis as f64 * physics.velocity.x;
+    let flat_distance_to_next = x_axis_abs as f64 * (target_center.x - position.x)
+        + z_axis_abs as f64 * (target_center.z - position.z);
+    let side_distance = z_axis_abs as f64 * (target_center.x - position.x).abs()
+        + x_axis_abs as f64 * (target_center.z - position.z).abs();
+
+    let lateral_motion =
+        x_axis_abs as f64 * physics.velocity.z + z_axis_abs as f64 * physics.velocity.x;
     if lateral_motion.abs() > 0.1 {
         return;
     }
@@ -134,8 +176,29 @@ fn execute_ascend_move(mut ctx: ExecuteCtx) {
         return;
     }
 
-    if BlockPos::from(position) == start {
-        ctx.jump();
+    // if the target block is a stair that's facing in the direction we're going, we
+    // shouldn't jump
+    let block_below_target = ctx.get_block_state(target.down(1));
+    if let Some(stair_facing) = validate_stair_and_get_facing(block_below_target) {
+        let expected_stair_facing = match (x_axis, z_axis) {
+            (0, 1) => Some(properties::FacingCardinal::North),
+            (1, 0) => Some(properties::FacingCardinal::East),
+            (0, -1) => Some(properties::FacingCardinal::South),
+            (-1, 0) => Some(properties::FacingCardinal::West),
+            _ => None,
+        };
+        if let Some(expected_stair_facing) = expected_stair_facing
+            && stair_facing == expected_stair_facing
+        {
+            return;
+        }
+    }
+
+    if player_pos_to_block_pos(position) == start {
+        // only jump if the target is more than 0.5 blocks above us
+        if target.y as f64 - position.y > 0.5 {
+            ctx.jump();
+        }
     }
 }
 #[must_use]
@@ -145,6 +208,23 @@ pub fn ascend_is_reached(
     }: IsReachedCtx,
 ) -> bool {
     BlockPos::from(position) == target || BlockPos::from(position) == target.down(1)
+}
+
+fn validate_stair_and_get_facing(block_state: BlockState) -> Option<properties::FacingCardinal> {
+    let top_bottom = block_state.property::<properties::TopBottom>();
+    if top_bottom != Some(properties::TopBottom::Bottom) {
+        return None;
+    }
+
+    block_state.property::<properties::FacingCardinal>()
+}
+fn cardinal_direction_to_facing_property(dir: CardinalDirection) -> properties::FacingCardinal {
+    match dir {
+        CardinalDirection::North => properties::FacingCardinal::North,
+        CardinalDirection::East => properties::FacingCardinal::East,
+        CardinalDirection::South => properties::FacingCardinal::South,
+        CardinalDirection::West => properties::FacingCardinal::West,
+    }
 }
 
 fn descend_move(ctx: &mut PathfinderCtx, pos: RelBlockPos) {
@@ -239,7 +319,9 @@ fn execute_descend_move(mut ctx: ExecuteCtx) {
         start_center.z + (center.z - start_center.z) * 1.5,
     );
 
-    if BlockPos::from(position) != target || horizontal_distance_from_target > 0.25 {
+    if (BlockPos::from(position).horizontal_distance_squared_to(target) > 0)
+        || horizontal_distance_from_target > 0.25
+    {
         if horizontal_distance_from_start < 1.25 {
             // this basically just exists to avoid doing spins while we're falling
             ctx.look_at(dest_ahead);
@@ -258,6 +340,7 @@ pub fn descend_is_reached(
         target,
         start,
         position,
+        physics,
         ..
     }: IsReachedCtx,
 ) -> bool {
@@ -267,8 +350,16 @@ pub fn descend_is_reached(
         start.z + (target.z - start.z) * 2,
     );
 
-    (BlockPos::from(position) == target || BlockPos::from(position) == dest_ahead)
-        && (position.y - target.y as f64) < 0.5
+    if player_pos_to_block_pos(position) == target
+        || player_pos_to_block_pos(position) == dest_ahead
+    {
+        if (position.y - target.y as f64) < 0.5 {
+            return true;
+        }
+    } else if player_pos_to_block_pos(position).up(1) == target && physics.on_ground() {
+        return true;
+    }
+    false
 }
 
 fn descend_forward_1_move(ctx: &mut PathfinderCtx, pos: RelBlockPos) {
@@ -324,14 +415,21 @@ fn descend_forward_1_move(ctx: &mut PathfinderCtx, pos: RelBlockPos) {
 }
 
 fn diagonal_move(ctx: &mut PathfinderCtx, pos: RelBlockPos) {
+    let mut base_cost = SPRINT_ONE_BLOCK_COST;
+    if ctx.world.is_block_water(pos.down(1)) {
+        base_cost = WALK_ONE_IN_WATER_COST;
+    }
+
+    // add 0.001 as a tie-breaker to avoid unnecessarily going diagonal
+    base_cost = base_cost.mul_add(SQRT_2, 0.001);
+
     for dir in CardinalDirection::iter() {
         let right = dir.right();
         let offset = RelBlockPos::new(dir.x() + right.x(), 0, dir.z() + right.z());
         let left_pos = RelBlockPos::new(pos.x + dir.x(), pos.y, pos.z + dir.z());
         let right_pos = RelBlockPos::new(pos.x + right.x(), pos.y, pos.z + right.z());
 
-        // +0.001 so it doesn't unnecessarily go diagonal sometimes
-        let mut cost = SPRINT_ONE_BLOCK_COST * SQRT_2 + 0.001;
+        let mut cost = base_cost;
 
         let left_passable = ctx.world.is_passable(left_pos);
         let right_passable = ctx.world.is_passable(right_pos);
@@ -363,6 +461,8 @@ fn diagonal_move(ctx: &mut PathfinderCtx, pos: RelBlockPos) {
 }
 fn execute_diagonal_move(mut ctx: ExecuteCtx) {
     let target_center = ctx.target.center();
+
+    ctx.jump_if_in_water();
 
     ctx.look_at(target_center);
     ctx.sprint(SprintDirection::Forward);

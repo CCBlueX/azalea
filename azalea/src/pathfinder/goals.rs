@@ -1,6 +1,9 @@
 //! The goals that a pathfinder can try to reach.
 
-use std::f32::consts::SQRT_2;
+use std::{
+    f32::consts::SQRT_2,
+    fmt::{self, Debug},
+};
 
 use azalea_core::position::{BlockPos, Vec3};
 use azalea_world::ChunkStorage;
@@ -8,8 +11,9 @@ use azalea_world::ChunkStorage;
 use serde::{Deserialize, Serialize};
 
 use super::costs::{COST_HEURISTIC, FALL_N_BLOCKS_COST, JUMP_ONE_BLOCK_COST};
+use crate::pathfinder::costs::JUMP_PENALTY;
 
-pub trait Goal {
+pub trait Goal: Debug + Send + Sync {
     #[must_use]
     fn heuristic(&self, n: BlockPos) -> f32;
     #[must_use]
@@ -29,7 +33,9 @@ impl Goal for BlockPosGoal {
         xz_heuristic(dx, dz) + y_heuristic(dy)
     }
     fn success(&self, n: BlockPos) -> bool {
-        n == self.0
+        // the second half of this condition is intended to fix issues when pathing to
+        // non-full blocks
+        n == self.0 || n.down(1) == self.0
     }
 }
 
@@ -71,8 +77,10 @@ impl Goal for XZGoal {
 
 fn y_heuristic(dy: f32) -> f32 {
     if dy > 0.0 {
-        *JUMP_ONE_BLOCK_COST * dy
+        (*JUMP_ONE_BLOCK_COST + JUMP_PENALTY) * dy
     } else {
+        // this assumes that we always descend 2 blocks at a time, which is fine because
+        // the heuristic should be an underestimate.
         FALL_N_BLOCKS_COST[2] / 2. * -dy
     }
 }
@@ -100,26 +108,34 @@ pub struct RadiusGoal {
     pub pos: Vec3,
     pub radius: f32,
 }
+impl RadiusGoal {
+    pub fn new(pos: Vec3, radius: f32) -> Self {
+        Self { pos, radius }
+    }
+}
 impl Goal for RadiusGoal {
     fn heuristic(&self, n: BlockPos) -> f32 {
         let n = n.center();
         let dx = (self.pos.x - n.x) as f32;
         let dy = (self.pos.y - n.y) as f32;
         let dz = (self.pos.z - n.z) as f32;
-        dx * dx + dy * dy + dz * dz
+
+        xz_heuristic(dx, dz) + y_heuristic(dy)
     }
     fn success(&self, n: BlockPos) -> bool {
         let n = n.center();
         let dx = (self.pos.x - n.x) as f32;
         let dy = (self.pos.y - n.y) as f32;
         let dz = (self.pos.z - n.z) as f32;
-        dx * dx + dy * dy + dz * dz <= self.radius * self.radius
+        dx.powi(2) + dy.powi(2) + dz.powi(2) <= self.radius.powi(2)
     }
 }
 
 /// Do the opposite of the given goal.
 #[derive(Debug)]
+#[deprecated = "`InverseGoal` has poor performance and often doesn't work as expected, consider using different goals."]
 pub struct InverseGoal<T: Goal>(pub T);
+#[allow(deprecated)]
 impl<T: Goal> Goal for InverseGoal<T> {
     fn heuristic(&self, n: BlockPos) -> f32 {
         -self.0.heuristic(n)
@@ -186,34 +202,71 @@ impl<T: Goal> Goal for AndGoals<T> {
 }
 
 /// Move to a position where we can reach the given block.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ReachBlockPosGoal {
     pub pos: BlockPos,
+    pub distance: f64,
     pub chunk_storage: ChunkStorage,
+
+    max_check_distance: i32,
+}
+impl ReachBlockPosGoal {
+    pub fn new(pos: BlockPos, chunk_storage: ChunkStorage) -> Self {
+        Self::new_with_distance(pos, 4.5, chunk_storage)
+    }
+
+    pub fn new_with_distance(pos: BlockPos, distance: f64, chunk_storage: ChunkStorage) -> Self {
+        Self {
+            pos,
+            distance,
+            chunk_storage,
+            max_check_distance: (distance + 2.).ceil() as i32,
+        }
+    }
 }
 impl Goal for ReachBlockPosGoal {
     fn heuristic(&self, n: BlockPos) -> f32 {
         BlockPosGoal(self.pos).heuristic(n)
     }
     fn success(&self, n: BlockPos) -> bool {
-        // only do the expensive check if we're close enough
-        let max_pick_range = 6;
-        let actual_pick_range = 4.5;
+        let head = n.up(1);
+        // the player's head is in the block or adjacent to it, so assume that it's
+        // always reachable (we do this to account for mining)
+        if head == self.pos
+            || head.north(1) == self.pos
+            || head.south(1) == self.pos
+            || head.east(1) == self.pos
+            || head.west(1) == self.pos
+            || head.up(1) == self.pos
+            || head.down(1) == self.pos
+        {
+            return true;
+        }
 
-        let distance = (self.pos - n).length_squared();
-        if distance > max_pick_range * max_pick_range {
+        // only do the expensive check if we're close enough
+        let distance_squared = self.pos.distance_squared_to(n);
+        if distance_squared > self.max_check_distance.pow(2) {
             return false;
         }
 
-        let eye_position = n.to_vec3_floored() + Vec3::new(0.5, 1.62, 0.5);
-        let look_direction = crate::direction_looking_at(&eye_position, &self.pos.center());
-        let block_hit_result = azalea_client::interact::pick(
-            &look_direction,
-            &eye_position,
+        let eye_position = n.center_bottom().up(1.62);
+        let look_direction = crate::bot::direction_looking_at(eye_position, self.pos.center());
+        let block_hit_result = azalea_client::interact::pick::pick_block(
+            look_direction,
+            eye_position,
             &self.chunk_storage,
-            actual_pick_range,
+            self.distance,
         );
 
         block_hit_result.block_pos == self.pos
+    }
+}
+impl Debug for ReachBlockPosGoal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReachBlockPosGoal")
+            .field("pos", &self.pos)
+            .field("distance", &self.distance)
+            .field("max_check_distance", &self.max_check_distance)
+            .finish()
     }
 }

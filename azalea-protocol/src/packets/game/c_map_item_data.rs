@@ -1,8 +1,10 @@
-use azalea_buf::{AzBuf, AzaleaRead, AzaleaWrite};
+use std::io::{self, Cursor, Write};
+
+use azalea_buf::AzBuf;
 use azalea_chat::FormattedText;
 use azalea_protocol_macros::ClientboundGamePacket;
 
-#[derive(Clone, Debug, ClientboundGamePacket, AzBuf)]
+#[derive(AzBuf, ClientboundGamePacket, Clone, Debug, PartialEq)]
 pub struct ClientboundMapItemData {
     #[var]
     pub map_id: u32,
@@ -12,22 +14,22 @@ pub struct ClientboundMapItemData {
     pub color_patch: OptionalMapPatch,
 }
 
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug, PartialEq)]
 pub struct MapDecoration {
     pub decoration_type: DecorationType,
     pub x: i8,
     pub y: i8,
-    /// Minecraft does & 15 on this value, azalea-protocol doesn't. I don't
+    /// Minecraft does `& 15` on this value and azalea-protocol doesn't. I don't
     /// think it matters.
     pub rot: i8,
     pub name: Option<FormattedText>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OptionalMapPatch(pub Option<MapPatch>);
 
-impl AzaleaRead for OptionalMapPatch {
-    fn azalea_read(buf: &mut std::io::Cursor<&[u8]>) -> Result<Self, azalea_buf::BufReadError> {
+impl AzBuf for OptionalMapPatch {
+    fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, azalea_buf::BufReadError> {
         let pos = buf.position();
         Ok(Self(if u8::azalea_read(buf)? == 0 {
             None
@@ -36,10 +38,7 @@ impl AzaleaRead for OptionalMapPatch {
             Some(MapPatch::azalea_read(buf)?)
         }))
     }
-}
-
-impl AzaleaWrite for OptionalMapPatch {
-    fn azalea_write(&self, buf: &mut impl std::io::Write) -> Result<(), std::io::Error> {
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         match &self.0 {
             None => 0u8.azalea_write(buf),
             Some(m) => m.azalea_write(buf),
@@ -47,7 +46,7 @@ impl AzaleaWrite for OptionalMapPatch {
     }
 }
 
-#[derive(Debug, Clone, AzBuf)]
+#[derive(AzBuf, Clone, Debug, PartialEq)]
 pub struct MapPatch {
     pub width: u8,
     pub height: u8,
@@ -56,7 +55,7 @@ pub struct MapPatch {
     pub map_colors: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Copy, Debug, PartialEq)]
 pub enum DecorationType {
     Player,
     Frame,

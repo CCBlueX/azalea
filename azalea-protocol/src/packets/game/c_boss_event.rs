@@ -1,19 +1,21 @@
-use std::io::Cursor;
-use std::io::Write;
+use std::{
+    io,
+    io::{Cursor, Write},
+};
 
-use azalea_buf::{AzBuf, AzaleaRead, AzaleaReadVar, AzaleaWrite, AzaleaWriteVar, BufReadError};
+use azalea_buf::{AzBuf, AzBufVar, BufReadError};
 use azalea_chat::FormattedText;
 use azalea_core::bitset::FixedBitSet;
 use azalea_protocol_macros::ClientboundGamePacket;
 use uuid::Uuid;
 
-#[derive(Clone, Debug, AzBuf, ClientboundGamePacket)]
+#[derive(AzBuf, ClientboundGamePacket, Clone, Debug, PartialEq)]
 pub struct ClientboundBossEvent {
     pub id: Uuid,
     pub operation: Operation,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Operation {
     Add(AddOperation),
     Remove,
@@ -23,7 +25,7 @@ pub enum Operation {
     UpdateProperties(Properties),
 }
 
-impl AzaleaRead for Operation {
+impl AzBuf for Operation {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let operation_id = u32::azalea_read_var(buf)?;
         Ok(match operation_id {
@@ -36,14 +38,11 @@ impl AzaleaRead for Operation {
             _ => {
                 return Err(BufReadError::UnexpectedEnumVariant {
                     id: operation_id as i32,
-                })
+                });
             }
         })
     }
-}
-
-impl AzaleaWrite for Operation {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         match self {
             Operation::Add(add) => {
                 0u32.azalea_write_var(buf)?;
@@ -73,7 +72,7 @@ impl AzaleaWrite for Operation {
     }
 }
 
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug, PartialEq)]
 pub struct AddOperation {
     pub name: FormattedText,
     pub progress: f32,
@@ -81,13 +80,13 @@ pub struct AddOperation {
     pub properties: Properties,
 }
 
-#[derive(Clone, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Debug, PartialEq)]
 pub struct Style {
     pub color: BossBarColor,
     pub overlay: BossBarOverlay,
 }
 
-#[derive(AzBuf, Clone, Copy, Debug)]
+#[derive(AzBuf, Clone, Copy, Debug, PartialEq)]
 pub enum BossBarColor {
     Pink = 0,
     Blue = 1,
@@ -98,7 +97,7 @@ pub enum BossBarColor {
     White = 6,
 }
 
-#[derive(AzBuf, Clone, Copy, Debug)]
+#[derive(AzBuf, Clone, Copy, Debug, PartialEq)]
 pub enum BossBarOverlay {
     Progress = 0,
     Notched6 = 1,
@@ -107,27 +106,24 @@ pub enum BossBarOverlay {
     Notched20 = 4,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Properties {
     pub darken_screen: bool,
     pub play_music: bool,
     pub create_world_fog: bool,
 }
 
-impl AzaleaRead for Properties {
+impl AzBuf for Properties {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let set = FixedBitSet::<{ 3_usize.div_ceil(8) }>::azalea_read(buf)?;
+        let set = FixedBitSet::<3>::azalea_read(buf)?;
         Ok(Self {
             darken_screen: set.index(0),
             play_music: set.index(1),
             create_world_fog: set.index(2),
         })
     }
-}
-
-impl AzaleaWrite for Properties {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
-        let mut set = FixedBitSet::<{ 3_usize.div_ceil(8) }>::new();
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
+        let mut set = FixedBitSet::<3>::new();
         if self.darken_screen {
             set.set(0);
         }

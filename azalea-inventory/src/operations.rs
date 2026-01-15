@@ -3,17 +3,18 @@ use std::ops::RangeInclusive;
 use azalea_buf::AzBuf;
 
 use crate::{
-    item::MaxStackSizeExt, AnvilMenuLocation, BeaconMenuLocation, BlastFurnaceMenuLocation,
-    BrewingStandMenuLocation, CartographyTableMenuLocation, Crafter3x3MenuLocation,
-    CraftingMenuLocation, EnchantmentMenuLocation, FurnaceMenuLocation, Generic3x3MenuLocation,
-    Generic9x1MenuLocation, Generic9x2MenuLocation, Generic9x3MenuLocation, Generic9x4MenuLocation,
-    Generic9x5MenuLocation, Generic9x6MenuLocation, GrindstoneMenuLocation, HopperMenuLocation,
-    ItemStack, ItemStackData, LecternMenuLocation, LoomMenuLocation, Menu, MenuLocation,
-    MerchantMenuLocation, Player, PlayerMenuLocation, ShulkerBoxMenuLocation, SmithingMenuLocation,
-    SmokerMenuLocation, StonecutterMenuLocation,
+    AnvilMenuLocation, BeaconMenuLocation, BlastFurnaceMenuLocation, BrewingStandMenuLocation,
+    CartographyTableMenuLocation, Crafter3x3MenuLocation, CraftingMenuLocation,
+    EnchantmentMenuLocation, FurnaceMenuLocation, Generic3x3MenuLocation, Generic9x1MenuLocation,
+    Generic9x2MenuLocation, Generic9x3MenuLocation, Generic9x4MenuLocation, Generic9x5MenuLocation,
+    Generic9x6MenuLocation, GrindstoneMenuLocation, HopperMenuLocation, ItemStack, ItemStackData,
+    LecternMenuLocation, LoomMenuLocation, Menu, MenuLocation, MerchantMenuLocation, Player,
+    PlayerMenuLocation, ShulkerBoxMenuLocation, SmithingMenuLocation, SmokerMenuLocation,
+    StonecutterMenuLocation, item::MaxStackSizeExt,
 };
 
-#[derive(Debug, Clone)]
+/// A type of click in a Minecraft inventory.
+#[derive(Clone, Debug)]
 pub enum ClickOperation {
     Pickup(PickupClick),
     QuickMove(QuickMoveClick),
@@ -24,13 +25,15 @@ pub enum ClickOperation {
     PickupAll(PickupAllClick),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum PickupClick {
-    /// Left mouse click. Note that in the protocol, None is represented as
-    /// -999.
+    /// Left mouse click.
+    ///
+    /// Note that in the protocol, None is represented as -999.
     Left { slot: Option<u16> },
-    /// Right mouse click. Note that in the protocol, None is represented as
-    /// -999.
+    /// Right mouse click.
+    ///
+    /// Note that in the protocol, None is represented as -999.
     Right { slot: Option<u16> },
     /// Drop cursor stack.
     LeftOutside,
@@ -44,7 +47,7 @@ impl From<PickupClick> for ClickOperation {
 }
 
 /// Shift click
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum QuickMoveClick {
     /// Shift + left mouse click
     Left { slot: u16 },
@@ -58,9 +61,11 @@ impl From<QuickMoveClick> for ClickOperation {
 }
 
 /// Used when you press number keys or F in an inventory.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SwapClick {
     pub source_slot: u16,
+    /// 0-8 for hotbar slots, 40 for offhand, everything else is treated as a
+    /// slot index.
     pub target_slot: u8,
 }
 
@@ -71,7 +76,7 @@ impl From<SwapClick> for ClickOperation {
 }
 /// Middle click, only defined for creative players in non-player
 /// inventories.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CloneClick {
     pub slot: u16,
 }
@@ -80,7 +85,7 @@ impl From<CloneClick> for ClickOperation {
         ClickOperation::Clone(click)
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum ThrowClick {
     /// Drop key (Q)
     Single { slot: u16 },
@@ -92,18 +97,18 @@ impl From<ThrowClick> for ClickOperation {
         ClickOperation::Throw(click)
     }
 }
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuickCraftClick {
     pub kind: QuickCraftKind,
     pub status: QuickCraftStatus,
 }
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QuickCraftKind {
     Left,
     Right,
     Middle,
 }
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QuickCraftStatusKind {
     /// Starting drag
     Start,
@@ -112,7 +117,7 @@ pub enum QuickCraftStatusKind {
     /// Ending drag
     End,
 }
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QuickCraftStatus {
     /// Starting drag
     Start,
@@ -131,11 +136,13 @@ impl From<QuickCraftStatus> for QuickCraftStatusKind {
     }
 }
 
-/// Double click
-#[derive(Debug, Clone)]
+/// Double click.
+#[derive(Clone, Debug)]
 pub struct PickupAllClick {
-    /// The slot that we're double clicking on. It should be empty or at least
-    /// not pickup-able (since the carried item is used as the filter).
+    /// The slot that we're double clicking on.
+    ///
+    /// It should be empty or at least not pickup-able (since the carried item
+    /// is used as the filter).
     pub slot: u16,
     /// Impossible in vanilla clients.
     pub reversed: bool,
@@ -250,7 +257,7 @@ impl ClickOperation {
     }
 }
 
-#[derive(AzBuf, Clone, Copy, Debug)]
+#[derive(AzBuf, Clone, Copy, Debug, PartialEq)]
 pub enum ClickType {
     Pickup = 0,
     QuickMove = 1,
@@ -615,13 +622,26 @@ impl Menu {
     }
 
     /// Whether the item in the given slot could be clicked and picked up.
+    ///
     /// TODO: right now this always returns true
     pub fn may_pickup(&self, _source_slot_index: usize) -> bool {
         true
     }
 
+    /// Whether the item in the slot can be picked up and placed.
+    pub fn allow_modification(&self, target_slot_index: usize) -> bool {
+        if !self.may_pickup(target_slot_index) {
+            return false;
+        }
+        let item = self.slot(target_slot_index).unwrap();
+        // the default here probably doesn't matter since we should only be calling this
+        // if we already checked that the slot isn't empty
+        item.as_present()
+            .is_some_and(|item| self.may_place(target_slot_index, item))
+    }
+
     /// Get the maximum number of items that can be placed in this slot.
-    pub fn max_stack_size(&self, _target_slot_index: usize) -> u32 {
+    pub fn max_stack_size(&self, _target_slot_index: usize) -> i32 {
         64
     }
 
@@ -655,7 +675,10 @@ impl Menu {
             }
         }
 
-        item_slot.is_empty()
+        let is_source_slot_now_empty = item_slot.is_empty();
+
+        *self.slot_mut(item_slot_index).unwrap() = item_slot;
+        is_source_slot_now_empty
     }
 
     /// Merge this item slot into the target item slot, only if the target item
@@ -675,29 +698,34 @@ impl Menu {
                 && target_item.is_same_item_and_components(item)
             {
                 let slot_item_limit = self.max_stack_size(target_slot_index);
-                let new_target_slot_data = item.split(u32::min(slot_item_limit, item.count as u32));
+                let new_target_slot_data = item.split(i32::min(slot_item_limit, item.count) as u32);
 
                 // get the target slot again but mut this time so we can update it
                 let target_slot = self.slot_mut(target_slot_index).unwrap();
-                *target_slot = ItemStack::Present(new_target_slot_data);
+                *target_slot = ItemStack::from(new_target_slot_data);
 
                 item_slot.update_empty();
             }
         }
     }
 
-    fn move_item_to_slot_if_empty(&mut self, item_slot: &mut ItemStack, target_slot_index: usize) {
-        let ItemStack::Present(item) = item_slot else {
+    fn move_item_to_slot_if_empty(
+        &mut self,
+        source_item: &mut ItemStack,
+        target_slot_index: usize,
+    ) {
+        let ItemStack::Present(source_item_data) = source_item else {
             return;
         };
         let target_slot = self.slot(target_slot_index).unwrap();
-        if target_slot.is_empty() && self.may_place(target_slot_index, item) {
+        if target_slot.is_empty() && self.may_place(target_slot_index, source_item_data) {
             let slot_item_limit = self.max_stack_size(target_slot_index);
-            let new_target_slot_data = item.split(u32::min(slot_item_limit, item.count as u32));
+            let new_target_slot_data =
+                source_item_data.split(i32::min(slot_item_limit, source_item_data.count) as u32);
+            source_item.update_empty();
 
             let target_slot = self.slot_mut(target_slot_index).unwrap();
-            *target_slot = ItemStack::Present(new_target_slot_data);
-            item_slot.update_empty();
+            *target_slot = new_target_slot_data.into();
         }
     }
 }

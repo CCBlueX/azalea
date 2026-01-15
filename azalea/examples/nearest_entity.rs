@@ -1,26 +1,31 @@
-use azalea::nearest_entity::EntityFinder;
-use azalea::ClientBuilder;
-use azalea::{Bot, LookAtEvent};
-use azalea_client::Account;
+use azalea::{
+    ClientBuilder,
+    bot::{Bot, LookAtEvent},
+    nearest_entity::EntityFinder,
+    prelude::*,
+};
+use azalea_client::account::Account;
 use azalea_core::tick::GameTick;
-use azalea_entity::metadata::{ItemItem, Player};
-use azalea_entity::{EyeHeight, LocalEntity, Position};
+use azalea_entity::{
+    LocalEntity, Position,
+    dimensions::EntityDimensions,
+    metadata::{ItemItem, Player},
+};
 use bevy_app::Plugin;
 use bevy_ecs::{
-    prelude::{Entity, EventWriter},
+    prelude::{Entity, MessageWriter},
     query::With,
     system::Query,
 };
 
 #[tokio::main]
-async fn main() {
+async fn main() -> AppExit {
     let account = Account::offline("bot");
 
     ClientBuilder::new()
         .add_plugins(LookAtStuffPlugin)
         .start(account, "localhost")
         .await
-        .unwrap();
 }
 
 pub struct LookAtStuffPlugin;
@@ -33,22 +38,22 @@ impl Plugin for LookAtStuffPlugin {
 fn look_at_everything(
     bots: Query<Entity, (With<LocalEntity>, With<Player>)>,
     entities: EntityFinder,
-    entity_positions: Query<(&Position, Option<&EyeHeight>)>,
-    mut look_at_event: EventWriter<LookAtEvent>,
+    entity_positions: Query<(&Position, Option<&EntityDimensions>)>,
+    mut look_at_event: MessageWriter<LookAtEvent>,
 ) {
     for bot_id in bots.iter() {
         let Some(entity) = entities.nearest_to_entity(bot_id, 16.0) else {
             continue;
         };
 
-        let (position, eye_height) = entity_positions.get(entity).unwrap();
+        let (position, dimensions) = entity_positions.get(entity).unwrap();
 
         let mut look_target = **position;
-        if let Some(eye_height) = eye_height {
-            look_target.y += **eye_height as f64;
+        if let Some(dimensions) = dimensions {
+            look_target.y += dimensions.eye_height as f64;
         }
 
-        look_at_event.send(LookAtEvent {
+        look_at_event.write(LookAtEvent {
             entity: bot_id,
             position: look_target,
         });

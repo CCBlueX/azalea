@@ -3,7 +3,7 @@ use azalea_protocol_macros::ServerboundGamePacket;
 
 use crate::common::client_information::ClientInformation;
 
-#[derive(Clone, Debug, AzBuf, ServerboundGamePacket)]
+#[derive(AzBuf, Clone, Debug, PartialEq, ServerboundGamePacket)]
 pub struct ServerboundClientInformation {
-    pub information: ClientInformation,
+    pub client_information: ClientInformation,
 }

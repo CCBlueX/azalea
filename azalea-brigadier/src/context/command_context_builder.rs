@@ -1,10 +1,15 @@
-use std::{collections::HashMap, fmt::Debug, rc::Rc, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt::{self, Debug},
+    rc::Rc,
+    sync::Arc,
+};
 
 use parking_lot::RwLock;
 
 use super::{
-    command_context::CommandContext, parsed_command_node::ParsedCommandNode,
-    string_range::StringRange, suggestion_context::SuggestionContext, ParsedArgument,
+    ParsedArgument, command_context::CommandContext, parsed_command_node::ParsedCommandNode,
+    string_range::StringRange, suggestion_context::SuggestionContext,
 };
 use crate::{
     command_dispatcher::CommandDispatcher,
@@ -72,7 +77,7 @@ impl<'a, S> CommandContextBuilder<'a, S> {
         self
     }
     pub fn with_argument(&mut self, name: &str, argument: ParsedArgument) -> &Self {
-        self.arguments.insert(name.to_string(), argument);
+        self.arguments.insert(name.to_owned(), argument);
         self
     }
     pub fn with_node(&mut self, node: Arc<RwLock<CommandNode<S>>>, range: StringRange) -> &Self {
@@ -97,7 +102,7 @@ impl<'a, S> CommandContextBuilder<'a, S> {
             range: self.range,
             forks: self.forks,
             modifier: self.modifier.clone(),
-            input: input.to_string(),
+            input: input.to_owned(),
         }
     }
 
@@ -107,18 +112,18 @@ impl<'a, S> CommandContextBuilder<'a, S> {
         }
 
         if self.range.end() < cursor {
-            if let Some(child) = &self.child {
-                child.find_suggestion_context(cursor)
-            } else if let Some(last) = self.nodes.last() {
-                SuggestionContext {
-                    parent: Arc::clone(&last.node),
-                    start_pos: last.range.end() + 1,
-                }
-            } else {
-                SuggestionContext {
-                    parent: Arc::clone(&self.root),
-                    start_pos: self.range.start(),
-                }
+            match &self.child {
+                Some(child) => child.find_suggestion_context(cursor),
+                _ => match self.nodes.last() {
+                    Some(last) => SuggestionContext {
+                        parent: Arc::clone(&last.node),
+                        start_pos: last.range.end() + 1,
+                    },
+                    _ => SuggestionContext {
+                        parent: Arc::clone(&self.root),
+                        start_pos: self.range.start(),
+                    },
+                },
             }
         } else {
             let mut prev = &self.root;
@@ -140,7 +145,7 @@ impl<'a, S> CommandContextBuilder<'a, S> {
 }
 
 impl<S> Debug for CommandContextBuilder<'_, S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CommandContextBuilder")
             // .field("arguments", &self.arguments)
             .field("root", &self.root)

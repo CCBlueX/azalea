@@ -1,26 +1,30 @@
 //! Read packets from a stream.
 
-use std::backtrace::Backtrace;
 use std::{
+    backtrace::Backtrace,
+    env,
     fmt::Debug,
+    io,
     io::{Cursor, Read},
+    sync::LazyLock,
 };
 
-use azalea_buf::AzaleaReadVar;
-use azalea_buf::BufReadError;
+use azalea_buf::{AzBufVar, BufReadError};
 use azalea_crypto::Aes128CfbDec;
 use flate2::read::ZlibDecoder;
 use futures::StreamExt;
 use futures_lite::future;
 use thiserror::Error;
 use tokio::io::AsyncRead;
-use tokio_util::bytes::Buf;
-use tokio_util::codec::{BytesCodec, FramedRead};
+use tokio_util::{
+    bytes::Buf,
+    codec::{BytesCodec, FramedRead},
+};
 use tracing::trace;
 
 use crate::packets::ProtocolPacket;
 
-#[derive(Error, Debug)]
+#[derive(Debug, Error)]
 pub enum ReadPacketError {
     #[error("Error reading packet {packet_name} (id {packet_id}): {source}")]
     Parse {
@@ -51,13 +55,13 @@ pub enum ReadPacketError {
     IoError {
         #[from]
         #[backtrace]
-        source: std::io::Error,
+        source: io::Error,
     },
     #[error("Connection closed")]
     ConnectionClosed,
 }
 
-#[derive(Error, Debug)]
+#[derive(Debug, Error)]
 pub enum FrameSplitterError {
     #[error("Couldn't read VarInt length for packet. The previous packet may have been corrupted")]
     LengthRead {
@@ -68,7 +72,7 @@ pub enum FrameSplitterError {
     Io {
         #[from]
         #[backtrace]
-        source: std::io::Error,
+        source: io::Error,
     },
     #[error("Packet is longer than {max} bytes (is {size})")]
     BadLength { max: usize, size: usize },
@@ -79,7 +83,7 @@ pub enum FrameSplitterError {
 }
 
 /// Read a length, then read that amount of bytes from the `Cursor<Vec<u8>>`. If
-/// there's not enough data, return None
+/// there's not enough data, `None` is returned.
 fn parse_frame(buffer: &mut Cursor<Vec<u8>>) -> Result<Box<[u8]>, FrameSplitterError> {
     // copy the buffer first and read from the copy, then once we make sure
     // the packet is all good we read it fully
@@ -114,7 +118,14 @@ fn parse_frame(buffer: &mut Cursor<Vec<u8>>) -> Result<Box<[u8]>, FrameSplitterE
     if buffer.position() == buffer.get_ref().len() as u64 {
         // reset the inner vec once we've reached the end of the buffer so we don't keep
         // leaking memory
-        *buffer.get_mut() = Vec::new();
+        buffer.get_mut().clear();
+
+        // we just cap the capacity to 64KB instead of resetting it to save some
+        // allocations.
+        // and the reason we bother capping it at all is to avoid wasting memory if we
+        // get a big packet once and then never again.
+        buffer.get_mut().shrink_to(1024 * 64);
+
         buffer.set_position(0);
     }
 
@@ -149,9 +160,9 @@ pub fn deserialize_packet<P: ProtocolPacket + Debug>(
 // this is always true in multiplayer, false in singleplayer
 static VALIDATE_DECOMPRESSED: bool = true;
 
-pub static MAXIMUM_UNCOMPRESSED_LENGTH: u32 = 2_097_152;
+pub static MAXIMUM_UNCOMPRESSED_LENGTH: u32 = 8_388_608;
 
-#[derive(Error, Debug)]
+#[derive(Debug, Error)]
 pub enum DecompressionError {
     #[error("Couldn't read VarInt length for data")]
     LengthReadError {
@@ -162,7 +173,7 @@ pub enum DecompressionError {
     Io {
         #[from]
         #[backtrace]
-        source: std::io::Error,
+        source: io::Error,
     },
     #[error("Badly compressed packet - size of {size} is below server threshold of {threshold}")]
     BelowCompressionThreshold { size: u32, threshold: u32 },
@@ -172,8 +183,10 @@ pub enum DecompressionError {
     AboveCompressionThreshold { size: u32, maximum: u32 },
 }
 
-/// Get the decompressed bytes from a packet. It must have been decrypted
-/// first.
+/// Get the decompressed bytes from a packet.
+///
+/// The stream must have already been decrypted before passing it to this
+/// function.
 pub fn compression_decoder(
     stream: &mut Cursor<&[u8]>,
     compression_threshold: u32,
@@ -276,6 +289,8 @@ where
         buffer.get_mut().extend_from_slice(&bytes);
     }
 }
+/// Read a packet from the stream, then if necessary decrypt it, decompress
+/// it, and split it.
 pub fn try_read_raw_packet<R>(
     stream: &mut R,
     buffer: &mut Cursor<Vec<u8>>,
@@ -367,10 +382,14 @@ where
     }
 
     if tracing::enabled!(tracing::Level::TRACE) {
-        const DO_NOT_CUT_OFF_PACKET_LOGS: bool = false;
+        static DO_NOT_CUT_OFF_PACKET_LOGS: LazyLock<bool> = LazyLock::new(|| {
+            env::var("AZALEA_DO_NOT_CUT_OFF_PACKET_LOGS")
+                .map(|s| s == "1" || s == "true")
+                .unwrap_or(false)
+        });
 
         let buf_string: String = {
-            if !DO_NOT_CUT_OFF_PACKET_LOGS && buf.len() > 500 {
+            if !*DO_NOT_CUT_OFF_PACKET_LOGS && buf.len() > 500 {
                 let cut_off_buf = &buf[..500];
                 format!("{cut_off_buf:?}...")
             } else {
@@ -381,4 +400,58 @@ where
     };
 
     Ok(Some(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use azalea_buf::AzBuf as _;
+
+    use crate::{packets::game::ClientboundGamePacket, read::deserialize_packet};
+
+    #[test]
+    fn fuzzed_1() {
+        // oom: checks for unbounded TagMap
+        let _ = deserialize_packet::<ClientboundGamePacket>(&mut Cursor::new(
+            [132, 1, 255, 255, 255, 255, 255].as_slice(),
+        ));
+    }
+    #[test]
+    fn fuzzed_2() {
+        // oom: also checks for unbounded TagMap
+        let _ = deserialize_packet::<ClientboundGamePacket>(&mut Cursor::new(
+            [132, 1, 75, 0, 255, 255, 255, 255, 24, 0].as_slice(),
+        ));
+    }
+    #[test]
+    fn fuzzed_3() {
+        // panic: integer overflow in HolderSet::azalea_read
+        let _ = deserialize_packet::<ClientboundGamePacket>(&mut Cursor::new(
+            [
+                94, 44, 157, 38, 61, 37, 37, 37, 37, 37, 37, 65, 128, 128, 1, 1, 255, 252, 128,
+                128, 128, 128, 128, 128, 128, 40, 0,
+            ]
+            .as_slice(),
+        ));
+    }
+    #[test]
+    fn fuzzed_4() {
+        // memory leak in DataComponentPatch
+        let _ = deserialize_packet::<ClientboundGamePacket>(&mut Cursor::new(
+            [94, 94, 70, 52, 0, 6, 0].as_slice(),
+        ));
+    }
+    #[test]
+    fn fuzzed_5() {
+        // also a memory leak in DataComponentPatch
+        let _ = deserialize_packet::<ClientboundGamePacket>(&mut Cursor::new(
+            [94, 94, 70, 52, 0, 6, 0, 6, 0].as_slice(),
+        ));
+    }
+    #[test]
+    fn fuzzed_6() {
+        // memory leak in simdnbt
+        let _ = simdnbt::owned::Nbt::azalea_read(&mut Cursor::new([10, 10, 0, 0, 0].as_slice()));
+    }
 }

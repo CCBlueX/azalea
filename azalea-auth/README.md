@@ -1,6 +1,9 @@
-# Azalea Auth
+# `azalea-auth`
 
 A port of Mojang's Authlib and launcher authentication.
+
+The default location of Azalea's cache is at `~/.minecraft/azalea-auth.json`.
+You can delete or modify this file if you'd like to associate a cache key (usually an email) with a different account.
 
 # Examples
 
@@ -24,4 +27,4 @@ async fn main() {
 }
 ```
 
-Thanks to [wiki.vg contributors](https://wiki.vg/Microsoft_Authentication_Scheme), [Overhash](https://gist.github.com/OverHash/a71b32846612ba09d8f79c9d775bfadf), and [prismarine-auth contributors](https://github.com/PrismarineJS/prismarine-auth).
+Thanks to [wiki contributors](https://minecraft.wiki/w/Microsoft_authentication), [Overhash](https://gist.github.com/OverHash/a71b32846612ba09d8f79c9d775bfadf), and [prismarine-auth contributors](https://github.com/PrismarineJS/prismarine-auth).

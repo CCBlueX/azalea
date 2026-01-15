@@ -1,26 +1,34 @@
+mod components;
 pub mod indexing;
 mod relative_updates;
 
 use std::collections::HashSet;
 
-use azalea_block::BlockState;
-use azalea_core::position::{BlockPos, ChunkPos, Vec3};
-use azalea_world::{InstanceContainer, InstanceName, MinecraftEntityId};
-use bevy_app::{App, Plugin, PreUpdate, Update};
+use azalea_block::{BlockState, BlockTrait, fluid_state::FluidKind, properties};
+use azalea_core::{
+    entity_id::MinecraftEntityId,
+    position::{BlockPos, ChunkPos},
+    tick::GameTick,
+};
+use azalea_registry::{builtin::BlockKind, tags};
+use azalea_world::{ChunkStorage, WorldName, Worlds};
+use bevy_app::{App, Plugin, PostUpdate, Update};
 use bevy_ecs::prelude::*;
+pub use components::*;
 use derive_more::{Deref, DerefMut};
 use indexing::EntityUuidIndex;
 pub use relative_updates::RelativeEntityUpdate;
 use tracing::debug;
 
 use crate::{
-    metadata::Health, Dead, EyeHeight, FluidOnEyes, LocalEntity, LookDirection, OnClimbable,
-    Physics, Position,
+    FluidOnEyes, LookDirection, Physics, Pose, Position,
+    dimensions::{EntityDimensions, calculate_dimensions},
+    metadata::Health,
 };
 
 /// A Bevy [`SystemSet`] for various types of entity updates.
-#[derive(SystemSet, Debug, Hash, Eq, PartialEq, Clone)]
-pub enum EntityUpdateSet {
+#[derive(Clone, Debug, Eq, Hash, PartialEq, SystemSet)]
+pub enum EntityUpdateSystems {
     /// Create search indexes for entities.
     Index,
     /// Remove despawned entities from search indexes.
@@ -36,8 +44,8 @@ impl Plugin for EntityPlugin {
         // modified during update
         // despawned post-update (done by this plugin)
         app.add_systems(
-            PreUpdate,
-            indexing::remove_despawned_entities_from_indexes.in_set(EntityUpdateSet::Deindex),
+            PostUpdate,
+            indexing::remove_despawned_entities_from_indexes.in_set(EntityUpdateSystems::Deindex),
         )
         .add_systems(
             Update,
@@ -47,19 +55,19 @@ impl Plugin for EntityPlugin {
                     indexing::insert_entity_chunk_position,
                 )
                     .chain()
-                    .in_set(EntityUpdateSet::Index),
+                    .in_set(EntityUpdateSystems::Index),
                 (
                     relative_updates::debug_detect_updates_received_on_local_entities,
                     debug_new_entity,
                     add_dead,
                     clamp_look_direction,
-                    update_fluid_on_eyes,
                     update_on_climbable,
+                    (update_dimensions, update_bounding_box).chain(),
+                    update_crouching,
                 ),
             ),
         )
-        .add_systems(Update, update_bounding_box)
-        .add_systems(PreUpdate, update_in_loaded_chunk)
+        .add_systems(GameTick, (update_in_loaded_chunk, update_fluid_on_eyes))
         .init_resource::<EntityUuidIndex>();
     }
 }
@@ -75,12 +83,11 @@ fn debug_new_entity(query: Query<(Entity, Option<&LocalEntity>), Added<Minecraft
 }
 
 /// System that adds the [`Dead`] marker component if an entity's health is set
-/// to 0 (or less than 0). This will be present if an entity is doing the death
-/// animation.
+/// to 0 (or less than 0).
 ///
-/// Entities that are dead can not be revived.
-/// TODO: fact check this in-game by setting an entity's health to 0 and then
-/// not 0
+/// This will be present if an entity is doing the death animation.
+///
+/// Entities that are dead cannot be revived.
 pub fn add_dead(mut commands: Commands, query: Query<(Entity, &Health), Changed<Health>>) {
     for (entity, health) in query.iter() {
         if **health <= 0.0 {
@@ -90,34 +97,34 @@ pub fn add_dead(mut commands: Commands, query: Query<(Entity, &Health), Changed<
 }
 
 pub fn update_fluid_on_eyes(
-    mut query: Query<(&mut FluidOnEyes, &Position, &EyeHeight, &InstanceName)>,
-    instance_container: Res<InstanceContainer>,
+    mut query: Query<(&mut FluidOnEyes, &Position, &EntityDimensions, &WorldName)>,
+    worlds: Res<Worlds>,
 ) {
-    for (mut fluid_on_eyes, position, eye_height, instance_name) in query.iter_mut() {
-        let Some(instance) = instance_container.get(instance_name) else {
+    for (mut fluid_on_eyes, position, dimensions, world_name) in query.iter_mut() {
+        let Some(world) = worlds.get(world_name) else {
             continue;
         };
 
-        let adjusted_eye_y = position.y + (**eye_height as f64) - 0.1111111119389534;
-        let eye_block_pos = BlockPos::from(Vec3::new(position.x, adjusted_eye_y, position.z));
-        let fluid_at_eye = instance
+        let adjusted_eye_y = position.y + (dimensions.eye_height as f64) - 0.1111111119389534;
+        let eye_block_pos = BlockPos::from(position.with_y(adjusted_eye_y));
+        let fluid_at_eye = world
             .read()
-            .get_fluid_state(&eye_block_pos)
+            .get_fluid_state(eye_block_pos)
             .unwrap_or_default();
-        let fluid_cutoff_y = eye_block_pos.y as f64 + (fluid_at_eye.height as f64 / 16f64);
+        let fluid_cutoff_y = (eye_block_pos.y as f32 + fluid_at_eye.height()) as f64;
         if fluid_cutoff_y > adjusted_eye_y {
-            **fluid_on_eyes = fluid_at_eye.fluid;
+            **fluid_on_eyes = fluid_at_eye.kind;
         } else {
-            **fluid_on_eyes = azalea_registry::Fluid::Empty;
+            **fluid_on_eyes = FluidKind::Empty;
         }
     }
 }
 
 pub fn update_on_climbable(
-    mut query: Query<(&mut OnClimbable, &Position, &InstanceName)>,
-    instance_container: Res<InstanceContainer>,
+    mut query: Query<(&mut OnClimbable, &Position, &WorldName), With<LocalEntity>>,
+    worlds: Res<Worlds>,
 ) {
-    for (mut on_climbable, position, instance_name) in query.iter_mut() {
+    for (mut on_climbable, position, world_name) in query.iter_mut() {
         // TODO: there's currently no gamemode component that can be accessed from here,
         // maybe LocalGameMode should be replaced with two components, maybe called
         // EntityGameMode and PreviousGameMode?
@@ -126,51 +133,48 @@ pub fn update_on_climbable(
         //     continue;
         // }
 
-        let Some(instance) = instance_container.get(instance_name) else {
+        let Some(world) = worlds.get(world_name) else {
             continue;
         };
 
-        let instance = instance.read();
+        let world = world.read();
 
         let block_pos = BlockPos::from(position);
-        let block_state_at_feet = instance.get_block_state(&block_pos).unwrap_or_default();
-        let block_at_feet = Box::<dyn azalea_block::Block>::from(block_state_at_feet);
+        let block_state_at_feet = world.get_block_state(block_pos).unwrap_or_default();
+        let block_at_feet = Box::<dyn BlockTrait>::from(block_state_at_feet);
         let registry_block_at_feet = block_at_feet.as_registry_block();
 
-        **on_climbable = azalea_registry::tags::blocks::CLIMBABLE.contains(&registry_block_at_feet)
-            || (azalea_registry::tags::blocks::TRAPDOORS.contains(&registry_block_at_feet)
-                && is_trapdoor_useable_as_ladder(block_state_at_feet, block_pos, &instance));
+        **on_climbable = tags::blocks::CLIMBABLE.contains(&registry_block_at_feet)
+            || (tags::blocks::TRAPDOORS.contains(&registry_block_at_feet)
+                && is_trapdoor_usable_as_ladder(block_state_at_feet, block_pos, &world));
     }
 }
 
-fn is_trapdoor_useable_as_ladder(
+fn is_trapdoor_usable_as_ladder(
     block_state: BlockState,
     block_pos: BlockPos,
-    instance: &azalea_world::Instance,
+    world: &azalea_world::World,
 ) -> bool {
     // trapdoor must be open
     if !block_state
-        .property::<azalea_block::properties::Open>()
+        .property::<properties::Open>()
         .unwrap_or_default()
     {
         return false;
     }
 
     // block below must be a ladder
-    let block_below = instance
-        .get_block_state(&block_pos.down(1))
-        .unwrap_or_default();
-    let registry_block_below =
-        Box::<dyn azalea_block::Block>::from(block_below).as_registry_block();
-    if registry_block_below != azalea_registry::Block::Ladder {
+    let block_below = world.get_block_state(block_pos.down(1)).unwrap_or_default();
+    let registry_block_below = Box::<dyn BlockTrait>::from(block_below).as_registry_block();
+    if registry_block_below != BlockKind::Ladder {
         return false;
     }
     // and the ladder must be facing the same direction as the trapdoor
     let ladder_facing = block_below
-        .property::<azalea_block::properties::Facing>()
+        .property::<properties::FacingCardinal>()
         .expect("ladder block must have facing property");
     let trapdoor_facing = block_state
-        .property::<azalea_block::properties::Facing>()
+        .property::<properties::FacingCardinal>()
         .expect("trapdoor block must have facing property");
     if ladder_facing != trapdoor_facing {
         return false;
@@ -180,51 +184,188 @@ fn is_trapdoor_useable_as_ladder(
 }
 
 /// A component that lists all the local player entities that have this entity
-/// loaded. If this is empty, the entity will be removed from the ECS.
-#[derive(Component, Clone, Deref, DerefMut)]
+/// loaded.
+///
+/// If this is empty, the entity will be removed from the ECS.
+#[derive(Clone, Component, Deref, DerefMut)]
 pub struct LoadedBy(pub HashSet<Entity>);
 
 pub fn clamp_look_direction(mut query: Query<&mut LookDirection>) {
     for mut look_direction in &mut query {
-        look_direction.y_rot = look_direction.y_rot.rem_euclid(360.0);
-        look_direction.x_rot = look_direction.x_rot.clamp(-90.0, 90.0) % 360.0;
+        *look_direction = look_direction.clamped();
     }
 }
 
-/// Sets the position of the entity. This doesn't update the cache in
-/// azalea-world, and should only be used within azalea-world!
+/// Sets the position of the entity.
+///
+/// This doesn't update the cache in azalea-world, and should only be used
+/// within azalea-world.
 ///
 /// # Safety
+///
 /// Cached position in the world must be updated.
-pub fn update_bounding_box(mut query: Query<(&Position, &mut Physics), Changed<Position>>) {
-    for (position, mut physics) in query.iter_mut() {
-        let bounding_box = physics.dimensions.make_bounding_box(**position);
+#[allow(clippy::type_complexity)]
+pub fn update_bounding_box(
+    mut query: Query<
+        (&mut Physics, &Position, &EntityDimensions),
+        Or<(Changed<Position>, Changed<EntityDimensions>)>,
+    >,
+) {
+    for (mut physics, position, dimensions) in query.iter_mut() {
+        let bounding_box = dimensions.make_bounding_box(**position);
         physics.bounding_box = bounding_box;
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub fn update_dimensions(
+    mut query: Query<
+        (&mut EntityDimensions, &EntityKindComponent, &Pose),
+        Or<(Changed<EntityKindComponent>, Changed<Pose>)>,
+    >,
+) {
+    for (mut dimensions, kind, pose) in query.iter_mut() {
+        *dimensions = calculate_dimensions(**kind, *pose);
+    }
+}
+
+pub fn update_crouching(query: Query<(&mut Crouching, &Pose), Without<LocalEntity>>) {
+    for (mut crouching, pose) in query {
+        let new_crouching = *pose == Pose::Crouching;
+        // avoid triggering change detection
+        if **crouching != new_crouching {
+            **crouching = new_crouching;
+        }
     }
 }
 
 /// Marks an entity that's in a loaded chunk. This is updated at the beginning
 /// of every tick.
-#[derive(Component, Clone, Debug, Copy)]
+///
+/// Internally, this is only used for player physics. Not to be confused with
+/// the somewhat similarly named [`LoadedBy`].
+#[derive(Clone, Component, Copy, Debug)]
 pub struct InLoadedChunk;
 
 /// Update the [`InLoadedChunk`] component for all entities in the world.
 pub fn update_in_loaded_chunk(
     mut commands: bevy_ecs::system::Commands,
-    query: Query<(Entity, &InstanceName, &Position)>,
-    instance_container: Res<InstanceContainer>,
+    query: Query<(Entity, &WorldName, &Position)>,
+    worlds: Res<Worlds>,
 ) {
-    for (entity, instance_name, position) in &query {
+    for (entity, world_name, position) in &query {
         let player_chunk_pos = ChunkPos::from(position);
-        let Some(instance_lock) = instance_container.get(instance_name) else {
+        let Some(world_lock) = worlds.get(world_name) else {
+            commands.entity(entity).remove::<InLoadedChunk>();
             continue;
         };
 
-        let in_loaded_chunk = instance_lock.read().chunks.get(&player_chunk_pos).is_some();
+        let in_loaded_chunk = world_lock.read().chunks.get(&player_chunk_pos).is_some();
         if in_loaded_chunk {
             commands.entity(entity).insert(InLoadedChunk);
         } else {
             commands.entity(entity).remove::<InLoadedChunk>();
         }
+    }
+}
+
+/// Get the position of the block below the entity, but a little lower.
+pub fn on_pos_legacy(chunk_storage: &ChunkStorage, position: Position) -> BlockPos {
+    on_pos(0.2, chunk_storage, position)
+}
+
+// int x = Mth.floor(this.position.x);
+// int y = Mth.floor(this.position.y - (double)var1);
+// int z = Mth.floor(this.position.z);
+// BlockPos var5 = new BlockPos(x, y, z);
+// if (this.level.getBlockState(var5).isAir()) {
+//    BlockPos var6 = var5.below();
+//    BlockState var7 = this.level.getBlockState(var6);
+//    if (var7.is(BlockTags.FENCES) || var7.is(BlockTags.WALLS) ||
+// var7.getBlock() instanceof FenceGateBlock) {       return var6;
+//    }
+// }
+// return var5;
+pub fn on_pos(offset: f32, chunk_storage: &ChunkStorage, pos: Position) -> BlockPos {
+    let x = pos.x.floor() as i32;
+    let y = (pos.y - offset as f64).floor() as i32;
+    let z = pos.z.floor() as i32;
+    let pos = BlockPos { x, y, z };
+
+    // TODO: check if block below is a fence, wall, or fence gate
+    let block_pos = pos.down(1);
+    let block_state = chunk_storage.get_block_state(block_pos);
+    if block_state == Some(BlockState::AIR) {
+        let block_pos_below = block_pos.down(1);
+        let block_state_below = chunk_storage.get_block_state(block_pos_below);
+        if let Some(_block_state_below) = block_state_below {
+            // if block_state_below.is_fence()
+            //     || block_state_below.is_wall()
+            //     || block_state_below.is_fence_gate()
+            // {
+            //     return block_pos_below;
+            // }
+        }
+    }
+
+    pos
+}
+
+#[cfg(test)]
+mod tests {
+    use azalea_block::{
+        blocks::{Ladder, OakTrapdoor},
+        properties::{FacingCardinal, TopBottom},
+    };
+    use azalea_core::position::{BlockPos, ChunkPos};
+    use azalea_registry::builtin::BlockKind;
+    use azalea_world::{Chunk, ChunkStorage, PartialWorld, World};
+
+    use super::is_trapdoor_usable_as_ladder;
+
+    #[test]
+    fn test_is_trapdoor_useable_as_ladder() {
+        let mut partial_world = PartialWorld::default();
+        let mut chunks = ChunkStorage::default();
+        partial_world.chunks.set(
+            &ChunkPos { x: 0, z: 0 },
+            Some(Chunk::default()),
+            &mut chunks,
+        );
+        partial_world.chunks.set_block_state(
+            BlockPos::new(0, 0, 0),
+            BlockKind::Stone.into(),
+            &chunks,
+        );
+
+        let ladder = Ladder {
+            facing: FacingCardinal::East,
+            waterlogged: false,
+        };
+        partial_world
+            .chunks
+            .set_block_state(BlockPos::new(0, 0, 0), ladder.into(), &chunks);
+
+        let trapdoor = OakTrapdoor {
+            facing: FacingCardinal::East,
+            half: TopBottom::Bottom,
+            open: true,
+            powered: false,
+            waterlogged: false,
+        };
+        partial_world
+            .chunks
+            .set_block_state(BlockPos::new(0, 1, 0), trapdoor.into(), &chunks);
+
+        let world = World::from(chunks);
+        let trapdoor_matches_ladder = is_trapdoor_usable_as_ladder(
+            world
+                .get_block_state(BlockPos::new(0, 1, 0))
+                .unwrap_or_default(),
+            BlockPos::new(0, 1, 0),
+            &world,
+        );
+
+        assert!(trapdoor_matches_ladder);
     }
 }

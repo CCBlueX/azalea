@@ -17,13 +17,9 @@
 
 use std::sync::Arc;
 
-use azalea_world::{MinecraftEntityId, PartialInstance};
-use bevy_ecs::{
-    prelude::{Component, Entity},
-    query::With,
-    system::{EntityCommand, Query},
-    world::{EntityWorldMut, World},
-};
+use azalea_core::entity_id::MinecraftEntityId;
+use azalea_world::PartialWorld;
+use bevy_ecs::prelude::*;
 use derive_more::{Deref, DerefMut};
 use parking_lot::RwLock;
 use tracing::warn;
@@ -42,12 +38,24 @@ use crate::LocalEntity;
 /// other clients within render distance will get too. You usually don't need
 /// this when the change isn't relative either.
 pub struct RelativeEntityUpdate {
-    pub partial_world: Arc<RwLock<PartialInstance>>,
+    pub partial_world: Arc<RwLock<PartialWorld>>,
     // a function that takes the entity and updates it
     pub update: Box<dyn FnOnce(&mut EntityWorldMut) + Send + Sync>,
 }
+impl RelativeEntityUpdate {
+    pub fn new(
+        partial_world: Arc<RwLock<PartialWorld>>,
+        update: impl FnOnce(&mut EntityWorldMut) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            partial_world,
+            update: Box::new(update),
+        }
+    }
+}
 
 /// A component that counts the number of times this entity has been modified.
+///
 /// This is used for making sure two clients don't do the same relative update
 /// on an entity.
 ///
@@ -57,19 +65,17 @@ pub struct RelativeEntityUpdate {
 pub struct UpdatesReceived(u32);
 
 impl EntityCommand for RelativeEntityUpdate {
-    fn apply(self, entity: Entity, world: &mut World) {
+    fn apply(self, mut entity: EntityWorldMut) {
         let partial_entity_infos = &mut self.partial_world.write().entity_infos;
 
-        let mut entity_mut = world.entity_mut(entity);
-
-        if Some(entity) == partial_entity_infos.owner_entity {
+        if Some(entity.id()) == partial_entity_infos.owner_entity {
             // if the entity owns this partial world, it's always allowed to update itself
-            (self.update)(&mut entity_mut);
+            (self.update)(&mut entity);
             return;
         };
 
-        let entity_id = *entity_mut.get::<MinecraftEntityId>().unwrap();
-        if entity_mut.contains::<LocalEntity>() {
+        let entity_id = *entity.get::<MinecraftEntityId>().unwrap();
+        if entity.contains::<LocalEntity>() {
             // a client tried to update another client, which isn't allowed
             return;
         }
@@ -79,7 +85,7 @@ impl EntityCommand for RelativeEntityUpdate {
             .get(&entity_id)
             .copied();
 
-        let can_update = if let Some(updates_received) = entity_mut.get::<UpdatesReceived>() {
+        let can_update = if let Some(updates_received) = entity.get::<UpdatesReceived>() {
             this_client_updates_received.unwrap_or(1) == **updates_received
         } else {
             // no UpdatesReceived means the entity was just spawned
@@ -91,23 +97,19 @@ impl EntityCommand for RelativeEntityUpdate {
                 .updates_received
                 .insert(entity_id, new_updates_received);
 
-            entity_mut.insert(UpdatesReceived(new_updates_received));
+            entity.insert(UpdatesReceived(new_updates_received));
 
-            let mut entity = world.entity_mut(entity);
             (self.update)(&mut entity);
         }
     }
 }
 
-/// The [`UpdatesReceived`] component should never be on [`LocalEntity`]
-/// entities. This warns if an entity has both components.
+/// A system that logs a warning if an entity has both [`UpdatesReceived`]
+/// and [`LocalEntity`].
 pub fn debug_detect_updates_received_on_local_entities(
     query: Query<Entity, (With<LocalEntity>, With<UpdatesReceived>)>,
 ) {
     for entity in &query {
-        warn!(
-            "Entity {:?} has both LocalEntity and UpdatesReceived",
-            entity
-        );
+        warn!("Entity {entity:?} has both LocalEntity and UpdatesReceived");
     }
 }

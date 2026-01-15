@@ -1,29 +1,44 @@
 //! Connect to remote servers/clients.
 
-use std::fmt::Debug;
-use std::io::Cursor;
-use std::marker::PhantomData;
-use std::net::SocketAddr;
+use std::{
+    fmt::{self, Debug, Display},
+    io::{self, Cursor},
+    marker::PhantomData,
+    net::SocketAddr,
+};
 
-use azalea_auth::game_profile::GameProfile;
-use azalea_auth::sessionserver::{ClientSessionServerError, ServerSessionServerError};
+#[cfg(feature = "online-mode")]
+use azalea_auth::{
+    game_profile::GameProfile,
+    sessionserver::{ClientSessionServerError, ServerSessionServerError},
+};
 use azalea_crypto::{Aes128CfbDec, Aes128CfbEnc};
 use thiserror::Error;
-use tokio::io::{AsyncWriteExt, BufStream};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf, ReuniteError};
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncWriteExt, BufStream},
+    net::{
+        TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf, ReuniteError},
+    },
+};
 use tracing::{error, info};
+#[cfg(feature = "online-mode")]
 use uuid::Uuid;
 
-use crate::packets::config::{ClientboundConfigPacket, ServerboundConfigPacket};
-use crate::packets::game::{ClientboundGamePacket, ServerboundGamePacket};
-use crate::packets::handshake::{ClientboundHandshakePacket, ServerboundHandshakePacket};
-use crate::packets::login::c_hello::ClientboundHello;
-use crate::packets::login::{ClientboundLoginPacket, ServerboundLoginPacket};
-use crate::packets::status::{ClientboundStatusPacket, ServerboundStatusPacket};
-use crate::packets::ProtocolPacket;
-use crate::read::{deserialize_packet, read_raw_packet, try_read_raw_packet, ReadPacketError};
-use crate::write::{serialize_packet, write_raw_packet};
+#[cfg(feature = "online-mode")]
+use crate::packets::login::ClientboundHello;
+use crate::{
+    packets::{
+        ProtocolPacket,
+        config::{ClientboundConfigPacket, ServerboundConfigPacket},
+        game::{ClientboundGamePacket, ServerboundGamePacket},
+        handshake::{ClientboundHandshakePacket, ServerboundHandshakePacket},
+        login::{ClientboundLoginPacket, ServerboundLoginPacket},
+        status::{ClientboundStatusPacket, ServerboundStatusPacket},
+    },
+    read::{ReadPacketError, deserialize_packet, read_raw_packet, try_read_raw_packet},
+    write::{serialize_packet, write_raw_packet},
+};
 
 pub struct RawReadConnection {
     pub read_stream: OwnedReadHalf,
@@ -57,18 +72,13 @@ pub struct WriteConnection<W: ProtocolPacket> {
 /// Join an offline-mode server and go through the handshake.
 /// ```rust,no_run
 /// use azalea_protocol::{
-///     resolver,
 ///     connect::Connection,
 ///     packets::{
-///         self,
-///         ClientIntention, PROTOCOL_VERSION,
-///         login::{
-///             ClientboundLoginPacket,
-///             ServerboundHello,
-///             ServerboundKey
-///         },
-///         handshake::ServerboundIntention
-///     }
+///         self, ClientIntention, PROTOCOL_VERSION,
+///         handshake::ServerboundIntention,
+///         login::{ClientboundLoginPacket, ServerboundHello, ServerboundKey},
+///     },
+///     resolver,
 /// };
 ///
 /// #[tokio::main]
@@ -82,15 +92,17 @@ pub struct WriteConnection<W: ProtocolPacket> {
 ///         hostname: resolved_address.ip().to_string(),
 ///         port: resolved_address.port(),
 ///         intention: ClientIntention::Login,
-///     }).await?;
+///     })
+///     .await?;
 ///
 ///     let mut conn = conn.login();
 ///
 ///     // login
 ///     conn.write(ServerboundHello {
-///         name: "bot".to_string(),
+///         name: "bot".to_owned(),
 ///         profile_id: uuid::Uuid::nil(),
-///     }).await?;
+///     })
+///     .await?;
 ///
 ///     let (conn, game_profile) = loop {
 ///         let packet = conn.read().await?;
@@ -101,14 +113,15 @@ pub struct WriteConnection<W: ProtocolPacket> {
 ///                 conn.write(ServerboundKey {
 ///                     key_bytes: e.encrypted_public_key,
 ///                     encrypted_challenge: e.encrypted_challenge,
-///                 }).await?;
+///                 })
+///                 .await?;
 ///                 conn.set_encryption_key(e.secret_key);
 ///             }
 ///             ClientboundLoginPacket::LoginCompression(p) => {
 ///                 conn.set_compression_threshold(p.compression_threshold);
 ///             }
 ///             ClientboundLoginPacket::LoginFinished(p) => {
-///                 break (conn.configuration(), p.game_profile);
+///                 break (conn.config(), p.game_profile);
 ///             }
 ///             ClientboundLoginPacket::LoginDisconnect(p) => {
 ///                 eprintln!("login disconnect: {}", p.reason);
@@ -155,7 +168,7 @@ impl RawReadConnection {
 }
 
 impl RawWriteConnection {
-    pub async fn write(&mut self, packet: &[u8]) -> std::io::Result<()> {
+    pub async fn write(&mut self, packet: &[u8]) -> io::Result<()> {
         if let Err(e) = write_raw_packet(
             packet,
             &mut self.write_stream,
@@ -165,7 +178,7 @@ impl RawWriteConnection {
         .await
         {
             // detect broken pipe
-            if e.kind() == std::io::ErrorKind::BrokenPipe {
+            if e.kind() == io::ErrorKind::BrokenPipe {
                 info!("Broken pipe, shutting down connection.");
                 if let Err(e) = self.shutdown().await {
                     error!("Couldn't shut down: {}", e);
@@ -177,7 +190,7 @@ impl RawWriteConnection {
     }
 
     /// End the connection.
-    pub async fn shutdown(&mut self) -> std::io::Result<()> {
+    pub async fn shutdown(&mut self) -> io::Result<()> {
         self.write_stream.shutdown().await
     }
 }
@@ -206,12 +219,12 @@ where
     W: ProtocolPacket + Debug,
 {
     /// Write a packet to the server.
-    pub async fn write(&mut self, packet: W) -> std::io::Result<()> {
+    pub async fn write(&mut self, packet: W) -> io::Result<()> {
         self.raw.write(&serialize_packet(&packet).unwrap()).await
     }
 
     /// End the connection.
-    pub async fn shutdown(&mut self) -> std::io::Result<()> {
+    pub async fn shutdown(&mut self) -> io::Result<()> {
         self.raw.shutdown().await
     }
 }
@@ -233,27 +246,39 @@ where
     }
 
     /// Write a packet to the other side of the connection.
-    pub async fn write(&mut self, packet: impl crate::packets::Packet<W>) -> std::io::Result<()> {
+    pub async fn write(&mut self, packet: impl crate::packets::Packet<W>) -> io::Result<()> {
         let packet = packet.into_variant();
         self.writer.write(packet).await
     }
 
-    /// Split the reader and writer into two objects. This doesn't allocate.
+    /// Split the reader and writer into two objects.
+    ///
+    /// This doesn't allocate.
     #[must_use]
     pub fn into_split(self) -> (ReadConnection<R>, WriteConnection<W>) {
         (self.reader, self.writer)
     }
+
+    /// Split the reader and writer into the state-agnostic
+    /// [`RawReadConnection`] and [`RawWriteConnection`] types.
+    ///
+    /// This is meant to help with some types of proxies.
+    #[must_use]
+    pub fn into_split_raw(self) -> (RawReadConnection, RawWriteConnection) {
+        (self.reader.raw, self.writer.raw)
+    }
 }
 
-#[derive(Error, Debug)]
+#[derive(Debug, Error)]
 pub enum ConnectionError {
     #[error("{0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
 }
 
 use socks5_impl::protocol::UserKey;
 
-#[derive(Debug, Clone)]
+/// An address and authentication method for connecting to a SOCKS5 proxy.
+#[derive(Clone, Debug)]
 pub struct Proxy {
     pub addr: SocketAddr,
     pub auth: Option<UserKey>,
@@ -262,6 +287,23 @@ pub struct Proxy {
 impl Proxy {
     pub fn new(addr: SocketAddr, auth: Option<UserKey>) -> Self {
         Self { addr, auth }
+    }
+}
+impl Display for Proxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "socks5://")?;
+        if let Some(auth) = &self.auth {
+            write!(f, "{auth}@")?;
+        }
+        write!(f, "{}", self.addr)
+    }
+}
+
+#[cfg(feature = "online-mode")]
+impl From<Proxy> for reqwest::Proxy {
+    fn from(proxy: Proxy) -> Self {
+        reqwest::Proxy::all(proxy.to_string())
+            .expect("azalea proxies should not fail to parse as reqwest proxies")
     }
 }
 
@@ -276,8 +318,9 @@ impl Connection<ClientboundHandshakePacket, ServerboundHandshakePacket> {
         Self::new_from_stream(stream).await
     }
 
-    /// Create a new connection to the given address and Socks5 proxy. If you're
-    /// not using a proxy, use [`Self::new`] instead.
+    /// Create a new connection to the given address and SOCKS5 proxy.
+    ///
+    /// If you're not using a proxy, use [`Self::new`] instead.
     pub async fn new_with_proxy(
         address: &SocketAddr,
         proxy: Proxy,
@@ -287,13 +330,15 @@ impl Connection<ClientboundHandshakePacket, ServerboundHandshakePacket> {
 
         let _ = socks5_impl::client::connect(&mut stream, address, proxy.auth)
             .await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(io::Error::other)?;
 
         Self::new_from_stream(stream.into_inner()).await
     }
 
-    /// Create a new connection from an existing stream. Useful if you want to
-    /// set custom options on the stream. Otherwise, just use [`Self::new`].
+    /// Create a new connection from an existing stream.
+    ///
+    /// Useful if you want to set custom options on the stream. Otherwise, just
+    /// use [`Self::new`].
     pub async fn new_from_stream(stream: TcpStream) -> Result<Self, ConnectionError> {
         let (read_stream, write_stream) = stream.into_split();
 
@@ -318,15 +363,17 @@ impl Connection<ClientboundHandshakePacket, ServerboundHandshakePacket> {
         })
     }
 
-    /// Change our state from handshake to login. This is the state that is used
-    /// for logging in.
+    /// Change our state from handshake to login.
+    ///
+    /// This is the state that is used for logging in.
     #[must_use]
     pub fn login(self) -> Connection<ClientboundLoginPacket, ServerboundLoginPacket> {
         Connection::from(self)
     }
 
-    /// Change our state from handshake to status. This is the state that is
-    /// used for pinging the server.
+    /// Change our state from handshake to status.
+    ///
+    /// This is the state that is used for pinging the server.
     #[must_use]
     pub fn status(self) -> Connection<ClientboundStatusPacket, ServerboundStatusPacket> {
         Connection::from(self)
@@ -335,8 +382,10 @@ impl Connection<ClientboundHandshakePacket, ServerboundHandshakePacket> {
 
 impl Connection<ClientboundLoginPacket, ServerboundLoginPacket> {
     /// Set our compression threshold, i.e. the maximum size that a packet is
-    /// allowed to be without getting compressed. If you set it to less than 0
-    /// then compression gets disabled.
+    /// allowed to be without getting compressed.
+    ///
+    /// Setting it to 0 means every packet will be compressed. If you set it to
+    /// less than 0 then compression is disabled.
     pub fn set_compression_threshold(&mut self, threshold: i32) {
         // if you pass a threshold of less than 0, compression is disabled
         if threshold >= 0 {
@@ -348,42 +397,47 @@ impl Connection<ClientboundLoginPacket, ServerboundLoginPacket> {
         }
     }
 
-    /// Set the encryption key that is used to encrypt and decrypt packets. It's
-    /// the same for both reading and writing.
+    /// Set the encryption key that is used to encrypt and decrypt packets.
+    ///
+    /// It's the same for both reading and writing.
     pub fn set_encryption_key(&mut self, key: [u8; 16]) {
         let (enc_cipher, dec_cipher) = azalea_crypto::create_cipher(&key);
         self.reader.raw.dec_cipher = Some(dec_cipher);
         self.writer.raw.enc_cipher = Some(enc_cipher);
     }
 
-    /// Change our state from login to configuration. This is the state where
-    /// the server sends us the registries and resource pack and stuff.
+    /// Change our state from login to configuration.
+    ///
+    /// This is the state where the server sends us the registries and the
+    /// resource pack.
     #[must_use]
-    pub fn configuration(self) -> Connection<ClientboundConfigPacket, ServerboundConfigPacket> {
+    pub fn config(self) -> Connection<ClientboundConfigPacket, ServerboundConfigPacket> {
         Connection::from(self)
     }
 
     /// Authenticate with Minecraft's servers, which is required to join
-    /// online-mode servers. This must happen when you get a
-    /// `ClientboundLoginPacket::Hello` packet.
+    /// online-mode servers.
+    ///
+    /// This must happen when you get a `ClientboundLoginPacket::Hello` packet.
     ///
     /// # Examples
     ///
     /// ```rust,no_run
     /// use azalea_auth::AuthResult;
-    /// use azalea_protocol::connect::Connection;
-    /// use azalea_protocol::packets::login::{
-    ///     ClientboundLoginPacket,
-    ///     ServerboundKey
+    /// use azalea_protocol::{
+    ///     connect::Connection,
+    ///     packets::login::{ClientboundLoginPacket, ServerboundKey},
     /// };
     /// use uuid::Uuid;
     /// # use azalea_protocol::ServerAddress;
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let AuthResult { access_token, profile } = azalea_auth::auth(
-    ///     "example@example.com",
-    ///     azalea_auth::AuthOpts::default()
-    /// ).await.expect("Couldn't authenticate");
+    /// let AuthResult {
+    ///     access_token,
+    ///     profile,
+    /// } = azalea_auth::auth("example@example.com", azalea_auth::AuthOpts::default())
+    ///     .await
+    ///     .expect("Couldn't authenticate");
     /// #
     /// # let address = ServerAddress::try_from("example@example.com").unwrap();
     /// # let resolved_address = azalea_protocol::resolver::resolve_address(&address).await?;
@@ -397,16 +451,13 @@ impl Connection<ClientboundLoginPacket, ServerboundLoginPacket> {
     ///     ClientboundLoginPacket::Hello(p) => {
     ///         // tell Mojang we're joining the server & enable encryption
     ///         let e = azalea_crypto::encrypt(&p.public_key, &p.challenge).unwrap();
-    ///         conn.authenticate(
-    ///             &access_token,
-    ///             &profile.id,
-    ///             e.secret_key,
-    ///             &p
-    ///         ).await?;
+    ///         conn.authenticate(&access_token, &profile.id, e.secret_key, &p, None)
+    ///             .await?;
     ///         conn.write(ServerboundKey {
     ///             key_bytes: e.encrypted_public_key,
     ///             encrypted_challenge: e.encrypted_challenge,
-    ///         }).await?;
+    ///         })
+    ///         .await?;
     ///         conn.set_encryption_key(e.secret_key);
     ///     }
     ///     _ => {}
@@ -414,34 +465,42 @@ impl Connection<ClientboundLoginPacket, ServerboundLoginPacket> {
     /// # Ok(())
     /// # }
     /// ```
+    #[cfg(feature = "online-mode")]
     pub async fn authenticate(
         &self,
         access_token: &str,
         uuid: &Uuid,
         private_key: [u8; 16],
         packet: &ClientboundHello,
+        sessionserver_proxy: Option<Proxy>,
     ) -> Result<(), ClientSessionServerError> {
-        azalea_auth::sessionserver::join(
+        use azalea_auth::sessionserver::{self, SessionServerJoinOpts};
+
+        sessionserver::join(SessionServerJoinOpts {
             access_token,
-            &packet.public_key,
-            &private_key,
+            public_key: &packet.public_key,
+            private_key: &private_key,
             uuid,
-            &packet.server_id,
-        )
+            server_id: &packet.server_id,
+            proxy: sessionserver_proxy.map(Proxy::into),
+        })
         .await
     }
 }
 
 impl Connection<ServerboundHandshakePacket, ClientboundHandshakePacket> {
-    /// Change our state from handshake to login. This is the state that is used
-    /// for logging in.
+    /// Change our state from handshake to login.
+    ///
+    /// This is the state that is used while negotiating encryption and
+    /// authenticating with Mojang.
     #[must_use]
     pub fn login(self) -> Connection<ServerboundLoginPacket, ClientboundLoginPacket> {
         Connection::from(self)
     }
 
-    /// Change our state from handshake to status. This is the state that is
-    /// used for pinging the server.
+    /// Change our state from handshake to status.
+    ///
+    /// This is the state that is used for pinging the server.
     #[must_use]
     pub fn status(self) -> Connection<ServerboundStatusPacket, ClientboundStatusPacket> {
         Connection::from(self)
@@ -450,8 +509,9 @@ impl Connection<ServerboundHandshakePacket, ClientboundHandshakePacket> {
 
 impl Connection<ServerboundLoginPacket, ClientboundLoginPacket> {
     /// Set our compression threshold, i.e. the maximum size that a packet is
-    /// allowed to be without getting compressed. If you set it to less than 0
-    /// then compression gets disabled.
+    /// allowed to be without getting compressed.
+    ///
+    /// If you set it to less than 0 then compression gets disabled.
     pub fn set_compression_threshold(&mut self, threshold: i32) {
         // if you pass a threshold of less than 0, compression is disabled
         if threshold >= 0 {
@@ -463,16 +523,18 @@ impl Connection<ServerboundLoginPacket, ClientboundLoginPacket> {
         }
     }
 
-    /// Set the encryption key that is used to encrypt and decrypt packets. It's
-    /// the same for both reading and writing.
+    /// Set the encryption key that is used to encrypt and decrypt packets.
+    ///
+    /// It's the same for both reading and writing.
     pub fn set_encryption_key(&mut self, key: [u8; 16]) {
         let (enc_cipher, dec_cipher) = azalea_crypto::create_cipher(&key);
         self.reader.raw.dec_cipher = Some(dec_cipher);
         self.writer.raw.enc_cipher = Some(enc_cipher);
     }
 
-    /// Change our state from login to game. This is the state that's used when
-    /// the client is actually in the game.
+    /// Change our state from login to game.
+    ///
+    /// This is the state that's used when the client is actually in the game.
     #[must_use]
     pub fn game(self) -> Connection<ServerboundGamePacket, ClientboundGamePacket> {
         Connection::from(self)
@@ -481,6 +543,7 @@ impl Connection<ServerboundLoginPacket, ClientboundLoginPacket> {
     /// Verify connecting clients have authenticated with Minecraft's servers.
     /// This must happen after the client sends a `ServerboundLoginPacket::Key`
     /// packet.
+    #[cfg(feature = "online-mode")]
     pub async fn authenticate(
         &self,
         username: &str,
@@ -493,14 +556,15 @@ impl Connection<ServerboundLoginPacket, ClientboundLoginPacket> {
 
     /// Change our state back to configuration.
     #[must_use]
-    pub fn configuration(self) -> Connection<ServerboundConfigPacket, ClientboundConfigPacket> {
+    pub fn config(self) -> Connection<ServerboundConfigPacket, ClientboundConfigPacket> {
         Connection::from(self)
     }
 }
 
 impl Connection<ServerboundConfigPacket, ClientboundConfigPacket> {
-    /// Change our state from configuration to game. This is the state that's
-    /// used when the client is actually in the world.
+    /// Change our state from configuration to game.
+    ///
+    /// This is the state that's used when the client is actually in the world.
     #[must_use]
     pub fn game(self) -> Connection<ServerboundGamePacket, ClientboundGamePacket> {
         Connection::from(self)
@@ -508,8 +572,9 @@ impl Connection<ServerboundConfigPacket, ClientboundConfigPacket> {
 }
 
 impl Connection<ClientboundConfigPacket, ServerboundConfigPacket> {
-    /// Change our state from configuration to game. This is the state that's
-    /// used when the client is actually in the world.
+    /// Change our state from configuration to game.
+    ///
+    /// This is the state that's used when the client is actually in the world.
     #[must_use]
     pub fn game(self) -> Connection<ClientboundGamePacket, ServerboundGamePacket> {
         Connection::from(self)
@@ -519,7 +584,14 @@ impl Connection<ClientboundConfigPacket, ServerboundConfigPacket> {
 impl Connection<ClientboundGamePacket, ServerboundGamePacket> {
     /// Change our state back to configuration.
     #[must_use]
-    pub fn configuration(self) -> Connection<ClientboundConfigPacket, ServerboundConfigPacket> {
+    pub fn config(self) -> Connection<ClientboundConfigPacket, ServerboundConfigPacket> {
+        Connection::from(self)
+    }
+}
+impl Connection<ServerboundGamePacket, ClientboundGamePacket> {
+    /// Change our state back to configuration.
+    #[must_use]
+    pub fn config(self) -> Connection<ServerboundConfigPacket, ClientboundConfigPacket> {
         Connection::from(self)
     }
 }

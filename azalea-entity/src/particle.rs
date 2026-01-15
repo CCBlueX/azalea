@@ -1,20 +1,22 @@
 use azalea_block::BlockState;
 use azalea_buf::AzBuf;
-use azalea_core::{color::RgbColor, position::BlockPos};
+use azalea_core::{color::RgbColor, entity_id::MinecraftEntityId, position::BlockPos};
 use azalea_inventory::ItemStack;
-use azalea_registry::ParticleKind;
-use bevy_ecs::component::Component;
+use azalea_registry::builtin::ParticleKind;
 
 // the order of this enum must be kept in sync with ParticleKind, otherwise
 // we get errors parsing particles.
+
 /// A [`ParticleKind`] with data potentially attached to it.
-#[derive(Component, Clone, Debug, AzBuf, Default)]
+#[cfg_attr(feature = "bevy_ecs", derive(bevy_ecs::component::Component))]
+#[derive(AzBuf, Clone, Debug, PartialEq)]
 pub enum Particle {
     AngryVillager,
     Block(BlockParticle),
     BlockMarker(BlockParticle),
     Bubble,
     Cloud,
+    CopperFireFlame,
     Crit,
     DamageIndicator,
     DragonBreath,
@@ -30,8 +32,7 @@ pub enum Particle {
     EnchantedHit,
     Enchant,
     EndRod,
-    #[default]
-    EntityEffect,
+    EntityEffect(ColorParticle),
     ExplosionEmitter,
     Explosion,
     Gust,
@@ -46,6 +47,7 @@ pub enum Particle {
     Infested,
     CherryLeaves,
     PaleOakLeaves,
+    TintedLeaves,
     SculkSoul,
     SculkCharge(SculkChargeParticle),
     SculkChargePop,
@@ -57,7 +59,7 @@ pub enum Particle {
     Heart,
     InstantEffect,
     Item(ItemParticle),
-    Vibration(VibrationParticle),
+    Vibration(Box<VibrationParticle>),
     Trail,
     ItemSlime,
     ItemCobweb,
@@ -123,11 +125,14 @@ pub enum Particle {
     RaidOmen,
     TrialOmen,
     BlockCrumble,
+    Firefly,
 }
 
 impl From<ParticleKind> for Particle {
-    /// Convert a particle kind into particle data. If the particle has data
-    /// attached (like block particles), then it's set to the default.
+    /// Convert a particle kind into particle data.
+    ///
+    /// If the particle has data attached (like block particles), then it's set
+    /// to the default.
     fn from(kind: ParticleKind) -> Self {
         // this is mostly just here so it fails to compile when a new particle is added
         // to ParticleKind, since `Particle` has to be updated manually
@@ -154,7 +159,7 @@ impl From<ParticleKind> for Particle {
             ParticleKind::EnchantedHit => Self::EnchantedHit,
             ParticleKind::Enchant => Self::Enchant,
             ParticleKind::EndRod => Self::EndRod,
-            ParticleKind::EntityEffect => Self::EntityEffect,
+            ParticleKind::EntityEffect => Self::EntityEffect(ColorParticle::default()),
             ParticleKind::ExplosionEmitter => Self::ExplosionEmitter,
             ParticleKind::Explosion => Self::Explosion,
             ParticleKind::Gust => Self::Gust,
@@ -165,6 +170,7 @@ impl From<ParticleKind> for Particle {
             ParticleKind::Flame => Self::Flame,
             ParticleKind::CherryLeaves => Self::CherryLeaves,
             ParticleKind::PaleOakLeaves => Self::PaleOakLeaves,
+            ParticleKind::TintedLeaves => Self::TintedLeaves,
             ParticleKind::SculkSoul => Self::SculkSoul,
             ParticleKind::SculkCharge => Self::SculkCharge(SculkChargeParticle::default()),
             ParticleKind::SculkChargePop => Self::SculkChargePop,
@@ -176,7 +182,7 @@ impl From<ParticleKind> for Particle {
             ParticleKind::Heart => Self::Heart,
             ParticleKind::InstantEffect => Self::InstantEffect,
             ParticleKind::Item => Self::Item(ItemParticle::default()),
-            ParticleKind::Vibration => Self::Vibration(VibrationParticle::default()),
+            ParticleKind::Vibration => Self::Vibration(Default::default()),
             ParticleKind::ItemSlime => Self::ItemSlime,
             ParticleKind::ItemSnowball => Self::ItemSnowball,
             ParticleKind::LargeSmoke => Self::LargeSmoke,
@@ -246,22 +252,30 @@ impl From<ParticleKind> for Particle {
             ParticleKind::TrialOmen => Self::TrialOmen,
             ParticleKind::Trail => Self::Trail,
             ParticleKind::BlockCrumble => Self::BlockCrumble,
+            ParticleKind::Firefly => Self::Firefly,
+            ParticleKind::CopperFireFlame => Self::CopperFireFlame,
         }
     }
 }
 
-#[derive(Debug, Clone, AzBuf, Default)]
+impl Default for Particle {
+    fn default() -> Self {
+        Self::EntityEffect(ColorParticle::default())
+    }
+}
+
+#[derive(AzBuf, Clone, Debug, Default, PartialEq)]
 pub struct BlockParticle {
     pub block_state: BlockState,
 }
-#[derive(Debug, Clone, AzBuf, Default)]
+#[derive(AzBuf, Clone, Debug, Default, PartialEq)]
 pub struct DustParticle {
     pub color: RgbColor,
     /// The scale, will be clamped between 0.01 and 4.
     pub scale: f32,
 }
 
-#[derive(Debug, Clone, AzBuf, Default)]
+#[derive(AzBuf, Clone, Debug, Default, PartialEq)]
 pub struct DustColorTransitionParticle {
     pub from: RgbColor,
     pub to: RgbColor,
@@ -269,28 +283,45 @@ pub struct DustColorTransitionParticle {
     pub scale: f32,
 }
 
-#[derive(Debug, Clone, AzBuf, Default)]
+#[derive(AzBuf, Clone, Debug, Default, PartialEq)]
+pub struct ColorParticle {
+    pub color: RgbColor,
+}
+
+#[derive(AzBuf, Clone, Debug, Default, PartialEq)]
 pub struct ItemParticle {
     pub item: ItemStack,
 }
 
-#[derive(Debug, Clone, AzBuf, Default)]
+#[derive(AzBuf, Clone, Debug, Default, PartialEq)]
 pub struct VibrationParticle {
-    pub origin: BlockPos,
-    pub position_type: String,
-    pub block_position: BlockPos,
-    #[var]
-    pub entity_id: u32,
+    pub position: PositionSource,
     #[var]
     pub ticks: u32,
 }
 
-#[derive(Debug, Clone, AzBuf, Default)]
+#[derive(AzBuf, Clone, Debug, PartialEq)]
+pub enum PositionSource {
+    Block(BlockPos),
+    Entity {
+        #[var]
+        id: MinecraftEntityId,
+        y_offset: f32,
+    },
+}
+impl Default for PositionSource {
+    fn default() -> Self {
+        // bad default but hopefully it never gets used anyways
+        Self::Block(BlockPos::default())
+    }
+}
+
+#[derive(AzBuf, Clone, Debug, Default, PartialEq)]
 pub struct SculkChargeParticle {
     pub roll: f32,
 }
 
-#[derive(Debug, Clone, AzBuf, Default)]
+#[derive(AzBuf, Clone, Debug, Default, PartialEq)]
 pub struct ShriekParticle {
     #[var]
     pub delay: i32, // The time in ticks before the particle is displayed

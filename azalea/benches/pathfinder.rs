@@ -1,21 +1,23 @@
 use std::{hint::black_box, sync::Arc, time::Duration};
 
 use azalea::{
+    BlockPos,
     pathfinder::{
-        astar::{self, a_star, PathfinderTimeout},
+        astar::{self, PathfinderTimeout, WeightedNode, a_star},
+        custom_state::CustomPathfinderStateRef,
         goals::{BlockPosGoal, Goal},
         mining::MiningCache,
         rel_block_pos::RelBlockPos,
         world::CachedWorld,
     },
-    BlockPos,
 };
 use azalea_core::position::{ChunkBlockPos, ChunkPos};
 use azalea_inventory::Menu;
+use azalea_registry::builtin::BlockKind;
 use azalea_world::{Chunk, ChunkStorage, PartialChunkStorage};
-use criterion::{criterion_group, criterion_main, Bencher, Criterion};
+use criterion::{Bencher, Criterion, criterion_group, criterion_main};
 use parking_lot::RwLock;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
 #[allow(dead_code)]
 fn generate_bedrock_world(
@@ -41,15 +43,15 @@ fn generate_bedrock_world(
             let mut chunk = chunk.write();
             for x in 0..16_u8 {
                 for z in 0..16_u8 {
-                    chunk.set(
+                    chunk.set_block_state(
                         &ChunkBlockPos::new(x, 1, z),
-                        azalea_registry::Block::Bedrock.into(),
+                        BlockKind::Bedrock.into(),
                         chunks.min_y,
                     );
-                    if rng.gen_bool(0.5) {
-                        chunk.set(
+                    if rng.random_bool(0.5) {
+                        chunk.set_block_state(
                             &ChunkBlockPos::new(x, 2, z),
-                            azalea_registry::Block::Bedrock.into(),
+                            BlockKind::Bedrock.into(),
                             chunks.min_y,
                         );
                     }
@@ -60,14 +62,14 @@ fn generate_bedrock_world(
 
     let mut start = BlockPos::new(-64, 4, -64);
     // move start down until it's on a solid block
-    while chunks.get_block_state(&start).unwrap().is_air() {
+    while chunks.get_block_state(start).unwrap().is_air() {
         start = start.down(1);
     }
     start = start.up(1);
 
     let mut end = BlockPos::new(63, 4, 63);
     // move end down until it's on a solid block
-    while chunks.get_block_state(&end).unwrap().is_air() {
+    while chunks.get_block_state(end).unwrap().is_air() {
         end = end.down(1);
     }
     end = end.up(1);
@@ -99,9 +101,9 @@ fn generate_mining_world(
             for y in chunks.min_y..(chunks.min_y + chunks.height as i32) {
                 for x in 0..16_u8 {
                     for z in 0..16_u8 {
-                        chunk.set(
+                        chunk.set_block_state(
                             &ChunkBlockPos::new(x, y, z),
-                            azalea_registry::Block::Stone.into(),
+                            BlockKind::Stone.into(),
                             chunks.min_y,
                         );
                     }
@@ -134,12 +136,19 @@ fn run_pathfinder_benchmark(
         let goal = BlockPosGoal(end);
 
         let successors = |pos: RelBlockPos| {
-            azalea::pathfinder::call_successors_fn(&cached_world, &mining_cache, successors_fn, pos)
+            azalea::pathfinder::call_successors_fn(
+                &cached_world,
+                &mining_cache,
+                &CustomPathfinderStateRef::default(),
+                successors_fn,
+                pos,
+            )
         };
 
         let astar::Path {
             movements,
             is_partial: partial,
+            ..
         } = a_star(
             RelBlockPos::get_origin(origin),
             |n| goal.heuristic(n.apply(origin)),
@@ -165,6 +174,55 @@ fn bench_pathfinder(c: &mut Criterion) {
         run_pathfinder_benchmark(b, generate_mining_world);
     });
     slow_group.finish();
+
+    c.bench_function("weighted_node_le g_score", |b| {
+        b.iter(|| {
+            WeightedNode::le(
+                &black_box(WeightedNode {
+                    index: 0,
+                    g_score: 1.,
+                    f_score: 0.,
+                }),
+                &black_box(WeightedNode {
+                    index: 0,
+                    g_score: 0.,
+                    f_score: 0.,
+                }),
+            )
+        });
+    });
+    c.bench_function("weighted_node_le f_score", |b| {
+        b.iter(|| {
+            WeightedNode::le(
+                &black_box(WeightedNode {
+                    index: 0,
+                    g_score: 0.,
+                    f_score: 1.,
+                }),
+                &black_box(WeightedNode {
+                    index: 0,
+                    g_score: 0.,
+                    f_score: 0.,
+                }),
+            )
+        });
+    });
+    c.bench_function("weighted_node_le eq", |b| {
+        b.iter(|| {
+            WeightedNode::le(
+                &black_box(WeightedNode {
+                    index: 0,
+                    g_score: 0.,
+                    f_score: 0.,
+                }),
+                &black_box(WeightedNode {
+                    index: 0,
+                    g_score: 0.,
+                    f_score: 0.,
+                }),
+            )
+        });
+    });
 }
 
 criterion_group!(benches, bench_pathfinder);

@@ -1,24 +1,24 @@
-use std::io::{Cursor, Write};
+use std::io::{self, Cursor, Write};
 
-use azalea_buf::{AzBuf, AzaleaRead, AzaleaWrite};
-use azalea_chat::{numbers::NumberFormat, FormattedText};
+use azalea_buf::AzBuf;
+use azalea_chat::{FormattedText, numbers::NumberFormat};
 use azalea_core::objectives::ObjectiveCriteria;
 use azalea_protocol_macros::ClientboundGamePacket;
 
-#[derive(Clone, Debug, AzBuf, ClientboundGamePacket)]
+#[derive(AzBuf, ClientboundGamePacket, Clone, Debug, PartialEq)]
 pub struct ClientboundSetObjective {
     pub objective_name: String,
     pub method: Method,
 }
 
-#[derive(Clone, Copy, Debug, AzBuf)]
+#[derive(AzBuf, Clone, Copy, Debug, PartialEq)]
 pub enum MethodKind {
     Add,
     Remove,
     Change,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Method {
     Add {
         display_name: FormattedText,
@@ -33,7 +33,7 @@ pub enum Method {
     },
 }
 
-impl AzaleaRead for Method {
+impl AzBuf for Method {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, azalea_buf::BufReadError> {
         let kind = MethodKind::azalea_read(buf)?;
         match kind {
@@ -50,10 +50,7 @@ impl AzaleaRead for Method {
             }),
         }
     }
-}
-
-impl AzaleaWrite for Method {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         match self {
             Method::Add {
                 display_name,

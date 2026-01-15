@@ -1,7 +1,9 @@
 use azalea_buf::AzBuf;
 use azalea_protocol_macros::ServerboundGamePacket;
 
-#[derive(Clone, Debug, AzBuf, ServerboundGamePacket)]
+use crate::common::movements::MoveFlags;
+
+#[derive(AzBuf, Clone, Debug, PartialEq, ServerboundGamePacket)]
 pub struct ServerboundMovePlayerStatusOnly {
-    pub on_ground: bool,
+    pub flags: MoveFlags,
 }

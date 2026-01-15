@@ -1,5 +1,5 @@
-use azalea_client::InstanceHolder;
-use azalea_world::MinecraftEntityId;
+use azalea_client::local_player::WorldHolder;
+use azalea_core::entity_id::MinecraftEntityId;
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::*;
 use derive_more::{Deref, DerefMut};
@@ -7,23 +7,23 @@ use derive_more::{Deref, DerefMut};
 pub struct SwarmPlugin;
 impl Plugin for SwarmPlugin {
     fn build(&self, app: &mut App) {
-        app.add_event::<SwarmReadyEvent>()
+        app.add_message::<SwarmReadyEvent>()
             .add_systems(Update, check_ready)
             .init_resource::<IsSwarmReady>();
     }
 }
 
 /// All the bots from the swarm are now in the world.
-#[derive(Event)]
+#[derive(Message)]
 pub struct SwarmReadyEvent;
 
-#[derive(Default, Resource, Deref, DerefMut)]
+#[derive(Default, Deref, DerefMut, Resource)]
 struct IsSwarmReady(bool);
 
 fn check_ready(
-    query: Query<Option<&MinecraftEntityId>, With<InstanceHolder>>,
+    query: Query<Option<&MinecraftEntityId>, With<WorldHolder>>,
     mut is_swarm_ready: ResMut<IsSwarmReady>,
-    mut ready_events: EventWriter<SwarmReadyEvent>,
+    mut ready_events: MessageWriter<SwarmReadyEvent>,
 ) {
     // if we already know the swarm is ready, do nothing
     if **is_swarm_ready {
@@ -38,5 +38,5 @@ fn check_ready(
 
     // all the players are in the world, so we're ready
     **is_swarm_ready = true;
-    ready_events.send(SwarmReadyEvent);
+    ready_events.write(SwarmReadyEvent);
 }

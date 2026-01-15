@@ -1,10 +1,11 @@
 use azalea::{
-    pathfinder::simulation::{SimulatedPlayerBundle, SimulationSet},
     Vec3,
+    pathfinder::simulation::{SimulatedPlayerBundle, SimulationSet},
 };
 use azalea_core::position::{ChunkBlockPos, ChunkPos};
+use azalea_registry::builtin::BlockKind;
 use azalea_world::{Chunk, ChunkStorage, PartialChunkStorage};
-use criterion::{criterion_group, criterion_main, Bencher, Criterion};
+use criterion::{Bencher, Criterion, criterion_group, criterion_main};
 
 #[allow(dead_code)]
 fn generate_world(partial_chunks: &mut PartialChunkStorage, size: u32) -> ChunkStorage {
@@ -25,9 +26,9 @@ fn generate_world(partial_chunks: &mut PartialChunkStorage, size: u32) -> ChunkS
             let mut chunk = chunk.write();
             for x in 0..16_u8 {
                 for z in 0..16_u8 {
-                    chunk.set(
+                    chunk.set_block_state(
                         &ChunkBlockPos::new(x, 1, z),
-                        azalea_registry::Block::OakFence.into(),
+                        BlockKind::OakFence.into(),
                         chunks.min_y,
                     );
                 }

@@ -3,9 +3,14 @@ use azalea_core::{direction::CardinalDirection, position::BlockPos};
 use tracing::trace;
 
 use super::{Edge, ExecuteCtx, IsReachedCtx, MoveData, PathfinderCtx};
-use crate::pathfinder::{astar, costs::*, rel_block_pos::RelBlockPos};
+use crate::pathfinder::{astar, costs::*, player_pos_to_block_pos, rel_block_pos::RelBlockPos};
 
 pub fn parkour_move(ctx: &mut PathfinderCtx, node: RelBlockPos) {
+    if !ctx.world.is_block_solid(node.down(1)) {
+        // we can only parkour from solid blocks (not just standable blocks like slabs)
+        return;
+    }
+
     parkour_forward_1_move(ctx, node);
     parkour_forward_2_move(ctx, node);
     parkour_forward_3_move(ctx, node);
@@ -17,7 +22,7 @@ fn parkour_forward_1_move(ctx: &mut PathfinderCtx, pos: RelBlockPos) {
         let offset = RelBlockPos::new(dir.x() * 2, 0, dir.z() * 2);
 
         // make sure we actually have to jump
-        if ctx.world.is_block_solid((pos + gap_offset).down(1)) {
+        if ctx.world.is_block_standable((pos + gap_offset).down(1)) {
             continue;
         }
         if !ctx.world.is_passable(pos + gap_offset) {
@@ -70,16 +75,22 @@ fn parkour_forward_2_move(ctx: &mut PathfinderCtx, pos: RelBlockPos) {
         let offset = RelBlockPos::new(dir.x() * 3, 0, dir.z() * 3);
 
         // make sure we actually have to jump
-        if ctx.world.is_block_solid((pos + gap_1_offset).down(1))
-            || ctx.world.is_block_solid((pos + gap_2_offset).down(1))
+        if ctx.world.is_block_standable((pos + gap_1_offset).down(1))
+            || ctx.world.is_block_standable((pos + gap_2_offset).down(1))
         {
             continue;
         }
 
+        let mut cost = JUMP_PENALTY + WALK_ONE_BLOCK_COST * 3. + CENTER_AFTER_FALL_COST;
+
         let ascend: i32 = if ctx.world.is_standable(pos + offset.up(1)) {
             1
         } else if ctx.world.is_standable(pos + offset) {
+            cost += FALL_N_BLOCKS_COST[1];
             0
+        } else if ctx.world.is_standable(pos + offset.down(1)) {
+            cost += FALL_N_BLOCKS_COST[2];
+            -1
         } else {
             continue;
         };
@@ -102,8 +113,6 @@ fn parkour_forward_2_move(ctx: &mut PathfinderCtx, pos: RelBlockPos) {
             continue;
         }
 
-        let cost = JUMP_PENALTY + WALK_ONE_BLOCK_COST * 3. + CENTER_AFTER_FALL_COST;
-
         ctx.edges.push(Edge {
             movement: astar::Movement {
                 target: pos + offset.up(ascend),
@@ -125,9 +134,9 @@ fn parkour_forward_3_move(ctx: &mut PathfinderCtx, pos: RelBlockPos) {
         let offset = RelBlockPos::new(dir.x() * 4, 0, dir.z() * 4);
 
         // make sure we actually have to jump
-        if ctx.world.is_block_solid((pos + gap_1_offset).down(1))
-            || ctx.world.is_block_solid((pos + gap_2_offset).down(1))
-            || ctx.world.is_block_solid((pos + gap_3_offset).down(1))
+        if ctx.world.is_block_standable((pos + gap_1_offset).down(1))
+            || ctx.world.is_block_standable((pos + gap_2_offset).down(1))
+            || ctx.world.is_block_standable((pos + gap_3_offset).down(1))
         {
             continue;
         }
@@ -196,8 +205,8 @@ fn execute_parkour_move(mut ctx: ExecuteCtx) {
     let dir = BlockPos::new(x_dir, 0, z_dir);
     let jump_at_pos = start + dir;
 
-    let is_at_start_block = BlockPos::from(position) == start;
-    let is_at_jump_block = BlockPos::from(position) == jump_at_pos;
+    let is_at_start_block = player_pos_to_block_pos(position) == start;
+    let is_at_jump_block = player_pos_to_block_pos(position) == jump_at_pos;
 
     let required_distance_from_center = if jump_distance <= 2 {
         // 1 block gap
@@ -232,9 +241,17 @@ fn execute_parkour_move(mut ctx: ExecuteCtx) {
 #[must_use]
 pub fn parkour_is_reached(
     IsReachedCtx {
-        position, target, ..
+        position,
+        target,
+        physics,
+        ..
     }: IsReachedCtx,
 ) -> bool {
     // 0.094 and not 0 for lilypads
-    BlockPos::from(position) == target && (position.y - target.y as f64) < 0.094
+    if player_pos_to_block_pos(position) == target && (position.y - target.y as f64) < 0.094 {
+        return true;
+    }
+
+    // this is to make it handle things like slabs correctly
+    player_pos_to_block_pos(position) == target && physics.on_ground()
 }

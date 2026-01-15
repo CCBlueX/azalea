@@ -5,16 +5,16 @@ pub mod handshake;
 pub mod login;
 pub mod status;
 
-use std::io::{Cursor, Write};
+use std::io::{self, Cursor, Write};
 
-use azalea_buf::{AzaleaReadVar, AzaleaWrite, AzaleaWriteVar, BufReadError};
+use azalea_buf::{AzBuf, AzBufVar, BufReadError};
 
 use crate::read::ReadPacketError;
 
-pub const PROTOCOL_VERSION: i32 = 769;
-pub const VERSION_NAME: &str = "1.21.4";
+pub const PROTOCOL_VERSION: i32 = 774;
+pub const VERSION_NAME: &str = "1.21.11";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ConnectionProtocol {
     Handshake = -1,
     Game = 0,
@@ -44,17 +44,23 @@ where
 {
     fn id(&self) -> u32;
 
-    /// Read a packet by its id, `ConnectionProtocol`, and flow
+    /// Returns Mojang's resource name for the packet.
+    ///
+    /// This doesn't include the "minecraft:" prefix, it just returns a string
+    /// like `pong`.
+    fn name(&self) -> &'static str;
+
+    /// Read a packet by its ID, `ConnectionProtocol`, and flow.
     fn read(id: u32, buf: &mut Cursor<&[u8]>) -> Result<Self, Box<ReadPacketError>>;
 
-    fn write(&self, buf: &mut impl Write) -> Result<(), std::io::Error>;
+    fn write(&self, buf: &mut impl Write) -> io::Result<()>;
 }
 
 pub trait Packet<Protocol> {
     fn into_variant(self) -> Protocol;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ClientIntention {
     Status = 1,
     Login = 2,
@@ -83,16 +89,13 @@ impl From<ClientIntention> for ConnectionProtocol {
     }
 }
 
-impl azalea_buf::AzaleaRead for ClientIntention {
+impl AzBuf for ClientIntention {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let id = i32::azalea_read_var(buf)?;
         id.try_into()
             .map_err(|_| BufReadError::UnexpectedEnumVariant { id })
     }
-}
-
-impl AzaleaWrite for ClientIntention {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         (*self as i32).azalea_write_var(buf)
     }
 }

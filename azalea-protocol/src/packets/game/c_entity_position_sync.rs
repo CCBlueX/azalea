@@ -1,12 +1,13 @@
 use azalea_buf::AzBuf;
 use azalea_protocol_macros::ClientboundGamePacket;
+use azalea_core::entity_id::MinecraftEntityId;
 
 use crate::common::movements::PositionMoveRotation;
 
-#[derive(Clone, Debug, AzBuf, ClientboundGamePacket)]
+#[derive(AzBuf, ClientboundGamePacket, Clone, Debug, PartialEq)]
 pub struct ClientboundEntityPositionSync {
     #[var]
-    pub id: u32,
+    pub id: MinecraftEntityId,
     pub values: PositionMoveRotation,
     pub on_ground: bool,
 }

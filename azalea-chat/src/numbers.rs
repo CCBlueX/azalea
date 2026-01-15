@@ -1,16 +1,18 @@
 //! Contains a few ways to style numbers. At the time of writing, Minecraft only
 //! uses this for rendering scoreboard objectives.
 
-use std::io::{Cursor, Write};
+#[cfg(feature = "azalea-buf")]
+use std::io::{self, Cursor, Write};
 
 #[cfg(feature = "azalea-buf")]
-use azalea_buf::{AzaleaRead, AzaleaWrite};
-use azalea_registry::NumberFormatKind;
+use azalea_buf::AzBuf;
+#[cfg(feature = "azalea-buf")]
+use azalea_registry::builtin::NumberFormatKind;
 use simdnbt::owned::Nbt;
 
 use crate::FormattedText;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum NumberFormat {
     Blank,
     Styled { style: Nbt },
@@ -18,7 +20,7 @@ pub enum NumberFormat {
 }
 
 #[cfg(feature = "azalea-buf")]
-impl AzaleaRead for NumberFormat {
+impl AzBuf for NumberFormat {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, azalea_buf::BufReadError> {
         let kind = NumberFormatKind::azalea_read(buf)?;
         match kind {
@@ -31,11 +33,7 @@ impl AzaleaRead for NumberFormat {
             }),
         }
     }
-}
-
-#[cfg(feature = "azalea-buf")]
-impl AzaleaWrite for NumberFormat {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         match self {
             NumberFormat::Blank => NumberFormatKind::Blank.azalea_write(buf)?,
             NumberFormat::Styled { style } => {

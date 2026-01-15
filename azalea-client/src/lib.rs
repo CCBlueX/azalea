@@ -1,43 +1,28 @@
-//! Significantly abstract [`azalea_protocol`] so it's actually useable for
-//! real clients. If you want to make bots, you should use the
-//! [`azalea`] crate instead.
-//!
-//! [`azalea_protocol`]: https://docs.rs/azalea-protocol
-//! [`azalea`]: https://docs.rs/azalea
-
-#![allow(incomplete_features)]
+#![doc = include_str!("../README.md")]
 #![feature(error_generic_member_access)]
+#![feature(never_type)]
 
-mod account;
-pub mod attack;
-pub mod chat;
-pub mod chunks;
+pub mod account;
 mod client;
-pub mod configuration;
-pub mod disconnect;
-mod entity_query;
-pub mod events;
-pub mod interact;
-pub mod inventory;
-mod local_player;
-pub mod mining;
-pub mod movement;
-pub mod packet_handling;
+pub mod local_player;
 pub mod ping;
-mod player;
-pub mod raw_connection;
-pub mod respawn;
-pub mod task_pool;
+pub mod player;
+mod plugins;
 
-pub use account::{Account, AccountOpts};
+#[cfg(feature = "log")]
+#[doc(hidden)]
+pub mod test_utils;
+
+#[deprecated = "moved to `account::Account`."]
+pub type Account = account::Account;
+
+pub use azalea_physics::local_player::{PhysicsState, SprintDirection, WalkDirection};
 pub use azalea_protocol::common::client_information::ClientInformation;
+// Re-export bevy-tasks so plugins can make sure that they're using the same
+// version.
+pub use bevy_tasks;
 pub use client::{
-    start_ecs_runner, Client, DefaultPlugins, JoinError, JoinedClientBundle, StartClientOpts,
-    TickBroadcast,
+    InConfigState, InGameState, JoinedClientBundle, LocalPlayerBundle, start_ecs_runner,
 };
-pub use events::Event;
-pub use local_player::{GameProfileComponent, Hunger, InstanceHolder, TabList};
-pub use movement::{
-    PhysicsState, SprintDirection, StartSprintEvent, StartWalkEvent, WalkDirection,
-};
-pub use player::PlayerInfo;
+pub use movement::{StartSprintEvent, StartWalkEvent};
+pub use plugins::*;

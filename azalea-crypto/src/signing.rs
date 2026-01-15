@@ -1,25 +1,27 @@
+//! Chat signing, used in Minecraft to allow for messages to be reported.
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use azalea_buf::{AzBuf, AzaleaWrite};
+use azalea_buf::AzBuf;
 use rsa::{
-    signature::{RandomizedSigner, SignatureEncoding},
     RsaPrivateKey,
+    signature::{RandomizedSigner, SignatureEncoding},
 };
 use sha2::Sha256;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, AzBuf)]
+#[derive(AzBuf, Clone, Debug)]
 pub struct SaltSignaturePair {
     pub salt: u64,
     pub signature: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, AzBuf)]
+#[derive(AzBuf, Clone, Debug, PartialEq)]
 pub struct MessageSignature {
     pub bytes: [u8; 256],
 }
 
-#[derive(Clone, Debug, AzBuf, PartialEq)]
+#[derive(AzBuf, Clone, Debug, PartialEq)]
 pub struct SignedMessageHeader {
     pub previous_signature: Option<MessageSignature>,
     pub sender: Uuid,
@@ -83,7 +85,7 @@ pub fn sign_chat_message(opts: &SignChatMessageOptions) -> MessageSignature {
     // ... not implemented yet
 
     let signing_key = rsa::pkcs1v15::SigningKey::<Sha256>::new(opts.private_key.clone());
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let signature = signing_key
         .sign_with_rng(&mut rng, &data_to_sign)
         .to_bytes();

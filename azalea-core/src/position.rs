@@ -3,22 +3,33 @@
 //! The most common ones are [`Vec3`] and [`BlockPos`], which are usually used
 //! for entity positions and block positions, respectively.
 
-use std::str::FromStr;
 use std::{
     fmt,
-    hash::Hash,
+    hash::{Hash, Hasher},
+    io,
     io::{Cursor, Write},
-    ops::{Add, AddAssign, Mul, Rem, Sub},
+    ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Rem, Sub},
+    str::FromStr,
 };
 
-use azalea_buf::{AzBuf, AzaleaRead, AzaleaWrite, BufReadError};
+use azalea_buf::{AzBuf, BufReadError};
+use azalea_registry::identifier::Identifier;
+#[cfg(feature = "serde")]
+use serde::Serializer;
+use simdnbt::borrow::NbtTag;
 
-use crate::math;
-use crate::resource_location::ResourceLocation;
+use crate::{direction::Direction, math};
 
 macro_rules! vec3_impl {
     ($name:ident, $type:ty) => {
         impl $name {
+            /// The position where x, y, and z are all 0.
+            pub const ZERO: Self = Self {
+                x: 0 as $type,
+                y: 0 as $type,
+                z: 0 as $type,
+            };
+
             #[inline]
             pub const fn new(x: $type, y: $type, z: $type) -> Self {
                 Self { x, y, z }
@@ -34,7 +45,7 @@ macro_rules! vec3_impl {
             /// Get the squared distance from this position to another position.
             /// Equivalent to `(self - other).length_squared()`.
             #[inline]
-            pub fn distance_squared_to(&self, other: &Self) -> $type {
+            pub fn distance_squared_to(self, other: Self) -> $type {
                 (self - other).length_squared()
             }
 
@@ -44,7 +55,7 @@ macro_rules! vec3_impl {
             }
 
             #[inline]
-            pub fn horizontal_distance_squared_to(&self, other: &Self) -> $type {
+            pub fn horizontal_distance_squared_to(self, other: Self) -> $type {
                 (self - other).horizontal_distance_squared()
             }
 
@@ -115,6 +126,23 @@ macro_rules! vec3_impl {
                 self.x * other.x + self.y * other.y + self.z * other.z
             }
 
+            /// Make a new position with the lower coordinates for each axis.
+            pub fn min(&self, other: Self) -> Self {
+                Self {
+                    x: self.x.min(other.x),
+                    y: self.x.min(other.y),
+                    z: self.x.min(other.z),
+                }
+            }
+            /// Make a new position with the higher coordinates for each axis.
+            pub fn max(&self, other: Self) -> Self {
+                Self {
+                    x: self.x.max(other.x),
+                    y: self.x.max(other.y),
+                    z: self.x.max(other.z),
+                }
+            }
+
             /// Replace the Y with 0.
             #[inline]
             pub fn xz(&self) -> Self {
@@ -123,6 +151,16 @@ macro_rules! vec3_impl {
                     y: <$type>::default(),
                     z: self.z,
                 }
+            }
+
+            pub fn with_x(&self, x: $type) -> Self {
+                Self { x, ..*self }
+            }
+            pub fn with_y(&self, y: $type) -> Self {
+                Self { y, ..*self }
+            }
+            pub fn with_z(&self, z: $type) -> Self {
+                Self { z, ..*self }
             }
         }
 
@@ -138,13 +176,24 @@ macro_rules! vec3_impl {
                 }
             }
         }
-
         impl Add for $name {
             type Output = $name;
 
             #[inline]
             fn add(self, rhs: Self) -> Self::Output {
                 (&self).add(&rhs)
+            }
+        }
+        impl Add<$type> for $name {
+            type Output = Self;
+
+            #[inline]
+            fn add(self, rhs: $type) -> Self::Output {
+                Self {
+                    x: self.x + rhs,
+                    y: self.y + rhs,
+                    z: self.z + rhs,
+                }
             }
         }
 
@@ -203,6 +252,35 @@ macro_rules! vec3_impl {
                 }
             }
         }
+        impl MulAssign<$type> for $name {
+            #[inline]
+            fn mul_assign(&mut self, multiplier: $type) {
+                self.x *= multiplier;
+                self.y *= multiplier;
+                self.z *= multiplier;
+            }
+        }
+
+        impl Div<$type> for $name {
+            type Output = Self;
+
+            #[inline]
+            fn div(self, divisor: $type) -> Self::Output {
+                Self {
+                    x: self.x / divisor,
+                    y: self.y / divisor,
+                    z: self.z / divisor,
+                }
+            }
+        }
+        impl DivAssign<$type> for $name {
+            #[inline]
+            fn div_assign(&mut self, divisor: $type) {
+                self.x /= divisor;
+                self.y /= divisor;
+                self.z /= divisor;
+            }
+        }
 
         impl From<($type, $type, $type)> for $name {
             #[inline]
@@ -228,18 +306,31 @@ macro_rules! vec3_impl {
 /// Used to represent an exact position in the world where an entity could be.
 ///
 /// For blocks, [`BlockPos`] is used instead.
-#[derive(Clone, Copy, Debug, Default, PartialEq, AzBuf)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(AzBuf, Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec3 {
     pub x: f64,
     pub y: f64,
     pub z: f64,
 }
 vec3_impl!(Vec3, f64);
+impl simdnbt::FromNbtTag for Vec3 {
+    fn from_nbt_tag(tag: NbtTag) -> Option<Self> {
+        let pos = tag.list()?;
+        if let Some(pos) = pos.doubles() {
+            let [x, y, z] = <[f64; 3]>::try_from(pos).ok()?;
+            Some(Self { x, y, z })
+        } else if let Some(pos) = pos.floats() {
+            // used on hypixel
+            let [x, y, z] = <[f32; 3]>::try_from(pos).ok()?.map(|f| f as f64);
+            Some(Self { x, y, z })
+        } else {
+            None
+        }
+    }
+}
 
 impl Vec3 {
-    pub const ZERO: Vec3 = Vec3::new(0.0, 0.0, 0.0);
-
     /// Get the distance of this vector to the origin by doing
     /// `sqrt(x^2 + y^2 + z^2)`.
     pub fn length(&self) -> f64 {
@@ -248,7 +339,7 @@ impl Vec3 {
 
     /// Get the distance from this position to another position.
     /// Equivalent to `(self - other).length()`.
-    pub fn distance_to(&self, other: &Self) -> f64 {
+    pub fn distance_to(self, other: Self) -> f64 {
         (self - other).length()
     }
 
@@ -268,12 +359,60 @@ impl Vec3 {
         let z = self.z * (x_delta as f64) - self.x * (y_delta as f64);
         Vec3 { x, y, z }
     }
+
+    pub fn to_block_pos_floor(&self) -> BlockPos {
+        BlockPos {
+            x: self.x.floor() as i32,
+            y: self.y.floor() as i32,
+            z: self.z.floor() as i32,
+        }
+    }
+    pub fn to_block_pos_ceil(&self) -> BlockPos {
+        BlockPos {
+            x: self.x.ceil() as i32,
+            y: self.y.ceil() as i32,
+            z: self.z.ceil() as i32,
+        }
+    }
+
+    /// Whether the distance between this point and `other` is less than
+    /// `range`.
+    pub fn closer_than(&self, other: Vec3, range: f64) -> bool {
+        self.distance_squared_to(other) < range.powi(2)
+    }
 }
 
-/// The coordinates of a block in the world. For entities (if the coordinate
-/// with decimals), use [`Vec3`] instead.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+/// A lower precision [`Vec3`], used for some fields in entity metadata.
+#[derive(AzBuf, Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec3f32 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+impl From<Vec3f32> for Vec3 {
+    fn from(v: Vec3f32) -> Self {
+        Vec3 {
+            x: v.x as f64,
+            y: v.y as f64,
+            z: v.z as f64,
+        }
+    }
+}
+impl From<Vec3> for Vec3f32 {
+    fn from(v: Vec3) -> Self {
+        Vec3f32 {
+            x: v.x as f32,
+            y: v.y as f32,
+            z: v.z as f32,
+        }
+    }
+}
+
+/// The coordinates of a block in the world.
+///
+/// For entities (if the coordinates are floating-point), use [`Vec3`] instead.
+/// To convert a `BlockPos` to a `Vec3`, you'll usually want [`Self::center`].
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct BlockPos {
     pub x: i32,
     pub y: i32,
@@ -292,6 +431,16 @@ impl BlockPos {
         }
     }
 
+    /// Get the center of the bottom of a block position by adding 0.5 to the x
+    /// and z coordinates.
+    pub fn center_bottom(&self) -> Vec3 {
+        Vec3 {
+            x: self.x as f64 + 0.5,
+            y: self.y as f64,
+            z: self.z as f64 + 0.5,
+        }
+    }
+
     /// Convert the block position into a Vec3 without centering it.
     pub fn to_vec3_floored(&self) -> Vec3 {
         Vec3 {
@@ -306,50 +455,86 @@ impl BlockPos {
         (self.x.abs() + self.y.abs() + self.z.abs()) as u32
     }
 
-    /// Make a new BlockPos with the lower coordinates for each axis.
+    /// Add or subtract `1` to one of this position's coordinates, depending on
+    /// the direction.
     ///
     /// ```
-    /// # use azalea_core::position::BlockPos;
+    /// # use azalea_core::{position::BlockPos, direction::Direction};
+    /// let pos = BlockPos::new(10, 10, 10);
     /// assert_eq!(
-    ///     BlockPos::min(
-    ///        &BlockPos::new(1, 20, 300),
-    ///        &BlockPos::new(50, 40, 30),
-    ///    ),
-    ///    BlockPos::new(1, 20, 30),
+    ///     pos.offset_with_direction(Direction::North),
+    ///     BlockPos::new(10, 10, 9)
     /// );
     /// ```
-    pub fn min(&self, other: &Self) -> Self {
-        Self {
-            x: self.x.min(other.x),
-            y: self.y.min(other.y),
-            z: self.z.min(other.z),
-        }
+    pub fn offset_with_direction(self, direction: Direction) -> Self {
+        self + direction.normal()
     }
 
-    /// Make a new BlockPos with the higher coordinates for each axis.
+    /// Get the distance (as an f64) of this BlockPos to the origin by
+    /// doing `sqrt(x^2 + y^2 + z^2)`.
+    pub fn length(&self) -> f64 {
+        f64::sqrt((self.x * self.x + self.y * self.y + self.z * self.z) as f64)
+    }
+
+    /// Get the distance (as an f64) from this position to another position.
+    /// Equivalent to `(self - other).length()`.
     ///
-    /// ```
-    /// # use azalea_core::position::BlockPos;
-    /// assert_eq!(
-    ///    BlockPos::max(
-    ///       &BlockPos::new(1, 20, 300),
-    ///       &BlockPos::new(50, 40, 30),
-    ///   ),
-    ///   BlockPos::new(50, 40, 300),
-    /// );
-    /// ```
-    pub fn max(&self, other: &Self) -> Self {
-        Self {
-            x: self.x.max(other.x),
-            y: self.y.max(other.y),
-            z: self.z.max(other.z),
-        }
+    /// Note that if you're using this in a hot path, it may be more performant
+    /// to use [`BlockPos::distance_squared_to`] instead (by squaring the other
+    /// side in the comparison).
+    pub fn distance_to(self, other: Self) -> f64 {
+        (self - other).length()
+    }
+}
+#[cfg(feature = "serde")]
+impl serde::Serialize for BlockPos {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        // makes sure it gets serialized correctly for the checksum
+
+        use crate::codec_utils::IntArray;
+        IntArray([self.x, self.y, self.z]).serialize(serializer)
+    }
+}
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for BlockPos {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let [x, y, z] = <[i32; 3]>::deserialize(deserializer)?;
+        Ok(BlockPos { x, y, z })
     }
 }
 
-/// Chunk coordinates are used to represent where a chunk is in the world. You
-/// can convert the x and z to block coordinates by multiplying them by 16.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// An arbitrary position that's represented as 32-bit integers.
+///
+/// This is similar to [`BlockPos`], but isn't limited to representing block
+/// positions and can represent a larger range of numbers.
+#[derive(AzBuf, Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct Vec3i {
+    #[var]
+    pub x: i32,
+    #[var]
+    pub y: i32,
+    #[var]
+    pub z: i32,
+}
+vec3_impl!(Vec3i, i32);
+impl simdnbt::FromNbtTag for Vec3i {
+    fn from_nbt_tag(tag: NbtTag) -> Option<Self> {
+        let pos = tag.list()?.ints()?;
+        let [x, y, z] = <[i32; 3]>::try_from(pos).ok()?;
+        Some(Self { x, y, z })
+    }
+}
+
+/// Chunk coordinates are used to represent where a chunk is in the world.
+///
+/// You can convert the x and z to block coordinates by multiplying them by 16.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ChunkPos {
     pub x: i32,
     pub z: i32,
@@ -366,6 +551,17 @@ impl Add<ChunkPos> for ChunkPos {
         Self {
             x: self.x + rhs.x,
             z: self.z + rhs.z,
+        }
+    }
+}
+impl Add<ChunkBlockPos> for ChunkPos {
+    type Output = BlockPos;
+
+    fn add(self, rhs: ChunkBlockPos) -> Self::Output {
+        BlockPos {
+            x: self.x * 16 + rhs.x as i32,
+            y: rhs.y,
+            z: self.z * 16 + rhs.z as i32,
         }
     }
 }
@@ -388,14 +584,12 @@ impl From<u64> for ChunkPos {
         }
     }
 }
-impl AzaleaRead for ChunkPos {
+impl AzBuf for ChunkPos {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let long = u64::azalea_read(buf)?;
         Ok(ChunkPos::from(long))
     }
-}
-impl AzaleaWrite for ChunkPos {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         u64::from(*self).azalea_write(buf)?;
         Ok(())
     }
@@ -403,17 +597,17 @@ impl AzaleaWrite for ChunkPos {
 
 impl Hash for ChunkPos {
     #[inline]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    fn hash<H: Hasher>(&self, state: &mut H) {
         // optimized hash that only calls hash once
         u64::from(*self).hash(state);
     }
 }
-/// nohash_hasher lets us have IntMap<ChunkPos, _> which is significantly faster
-/// than a normal HashMap
+/// `nohash_hasher` lets us have IntMap<ChunkPos, _> which is significantly
+/// faster than a normal HashMap
 impl nohash_hasher::IsEnabled for ChunkPos {}
 
 /// The coordinates of a chunk section in the world.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ChunkSectionPos {
     pub x: i32,
     pub y: i32,
@@ -428,7 +622,7 @@ impl ChunkSectionPos {
 }
 
 /// The coordinates of a block inside a chunk.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ChunkBlockPos {
     pub x: u8,
     pub y: i32,
@@ -444,7 +638,7 @@ impl ChunkBlockPos {
 impl Hash for ChunkBlockPos {
     // optimized hash that only calls hash once
     #[inline]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    fn hash<H: Hasher>(&self, state: &mut H) {
         u64::from(*self).hash(state);
     }
 }
@@ -464,15 +658,75 @@ impl From<ChunkBlockPos> for u64 {
 }
 impl nohash_hasher::IsEnabled for ChunkBlockPos {}
 
-/// The coordinates of a block inside a chunk section. Each coordinate must be
-/// in the range [0, 15].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The coordinates of a block inside of a chunk section.
+///
+/// Each coordinate should be in the range 0..=15.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ChunkSectionBlockPos {
     pub x: u8,
     pub y: u8,
     pub z: u8,
 }
 vec3_impl!(ChunkSectionBlockPos, u8);
+
+/// The coordinates of a biome inside of a chunk section.
+///
+/// Each coordinate should be in the range 0..=3.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChunkSectionBiomePos {
+    pub x: u8,
+    pub y: u8,
+    pub z: u8,
+}
+impl From<&ChunkBiomePos> for ChunkSectionBiomePos {
+    #[inline]
+    fn from(pos: &ChunkBiomePos) -> Self {
+        ChunkSectionBiomePos {
+            x: pos.x,
+            y: (pos.y & 0b11) as u8,
+            z: pos.z,
+        }
+    }
+}
+impl From<ChunkBiomePos> for ChunkSectionBiomePos {
+    #[inline]
+    fn from(pos: ChunkBiomePos) -> Self {
+        Self::from(&pos)
+    }
+}
+vec3_impl!(ChunkSectionBiomePos, u8);
+
+/// The coordinates of a biome inside a chunk.
+///
+/// Biomes are 4x4 blocks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChunkBiomePos {
+    pub x: u8,
+    pub y: i32,
+    pub z: u8,
+}
+impl From<&BlockPos> for ChunkBiomePos {
+    #[inline]
+    fn from(pos: &BlockPos) -> Self {
+        ChunkBiomePos::from(&ChunkBlockPos::from(pos))
+    }
+}
+impl From<BlockPos> for ChunkBiomePos {
+    #[inline]
+    fn from(pos: BlockPos) -> Self {
+        ChunkBiomePos::from(&ChunkBlockPos::from(pos))
+    }
+}
+impl From<&ChunkBlockPos> for ChunkBiomePos {
+    #[inline]
+    fn from(pos: &ChunkBlockPos) -> Self {
+        ChunkBiomePos {
+            x: pos.x >> 2,
+            y: pos.y >> 2,
+            z: pos.z >> 2,
+        }
+    }
+}
 
 impl Add<ChunkSectionBlockPos> for ChunkSectionPos {
     type Output = BlockPos;
@@ -488,7 +742,7 @@ impl Add<ChunkSectionBlockPos> for ChunkSectionPos {
 impl Hash for ChunkSectionBlockPos {
     // optimized hash that only calls hash once
     #[inline]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    fn hash<H: Hasher>(&self, state: &mut H) {
         u16::from(*self).hash(state);
     }
 }
@@ -503,10 +757,11 @@ impl From<ChunkSectionBlockPos> for u16 {
 impl nohash_hasher::IsEnabled for ChunkSectionBlockPos {}
 
 /// A block pos with an attached world
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GlobalPos {
     // this is actually a ResourceKey in Minecraft, but i don't think it matters?
-    pub world: ResourceLocation,
+    pub dimension: Identifier,
     pub pos: BlockPos,
 }
 
@@ -553,6 +808,16 @@ impl From<&BlockPos> for ChunkSectionPos {
 impl From<ChunkSectionPos> for ChunkPos {
     fn from(pos: ChunkSectionPos) -> Self {
         ChunkPos { x: pos.x, z: pos.z }
+    }
+}
+impl From<&Vec3> for ChunkSectionPos {
+    fn from(pos: &Vec3) -> Self {
+        ChunkSectionPos::from(&BlockPos::from(pos))
+    }
+}
+impl From<Vec3> for ChunkSectionPos {
+    fn from(pos: Vec3) -> Self {
+        ChunkSectionPos::from(&pos)
     }
 }
 
@@ -650,6 +915,66 @@ impl fmt::Display for Vec3 {
     }
 }
 
+/// A 2D vector.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(AzBuf, Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+impl Vec2 {
+    const ZERO: Vec2 = Vec2 { x: 0.0, y: 0.0 };
+
+    #[inline]
+    pub fn new(x: f32, y: f32) -> Self {
+        Vec2 { x, y }
+    }
+    #[inline]
+    pub fn scale(&self, amount: f32) -> Self {
+        Vec2 {
+            x: self.x * amount,
+            y: self.y * amount,
+        }
+    }
+    #[inline]
+    pub fn dot(&self, other: Vec2) -> f32 {
+        self.x * other.x + self.y * other.y
+    }
+    #[inline]
+    pub fn normalized(&self) -> Self {
+        let length = (self.x * self.x + self.y * self.y).sqrt();
+        if length < 1e-4 {
+            return Vec2::ZERO;
+        }
+        Vec2 {
+            x: self.x / length,
+            y: self.y / length,
+        }
+    }
+    #[inline]
+    pub fn length_squared(&self) -> f32 {
+        self.x * self.x + self.y * self.y
+    }
+    #[inline]
+    pub fn length(&self) -> f32 {
+        self.length_squared().sqrt()
+    }
+}
+impl Mul<f32> for Vec2 {
+    type Output = Self;
+
+    #[inline]
+    fn mul(self, rhs: f32) -> Self::Output {
+        self.scale(rhs)
+    }
+}
+impl MulAssign<f32> for Vec2 {
+    #[inline]
+    fn mul_assign(&mut self, rhs: f32) {
+        *self = self.scale(rhs);
+    }
+}
+
 const PACKED_X_LENGTH: u64 = 1 + 25; // minecraft does something a bit more complicated to get this 25
 const PACKED_Z_LENGTH: u64 = PACKED_X_LENGTH;
 const PACKED_Y_LENGTH: u64 = 64 - PACKED_X_LENGTH - PACKED_Z_LENGTH;
@@ -659,7 +984,7 @@ const PACKED_Z_MASK: u64 = (1 << PACKED_Z_LENGTH) - 1;
 const Z_OFFSET: u64 = PACKED_Y_LENGTH;
 const X_OFFSET: u64 = PACKED_Y_LENGTH + PACKED_Z_LENGTH;
 
-impl AzaleaRead for BlockPos {
+impl AzBuf for BlockPos {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let val = i64::azalea_read(buf)?;
         let x = (val << (64 - X_OFFSET - PACKED_X_LENGTH) >> (64 - PACKED_X_LENGTH)) as i32;
@@ -667,30 +992,7 @@ impl AzaleaRead for BlockPos {
         let z = (val << (64 - Z_OFFSET - PACKED_Z_LENGTH) >> (64 - PACKED_Z_LENGTH)) as i32;
         Ok(BlockPos { x, y, z })
     }
-}
-
-impl AzaleaRead for GlobalPos {
-    fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        Ok(GlobalPos {
-            world: ResourceLocation::azalea_read(buf)?,
-            pos: BlockPos::azalea_read(buf)?,
-        })
-    }
-}
-
-impl AzaleaRead for ChunkSectionPos {
-    fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let long = i64::azalea_read(buf)?;
-        Ok(ChunkSectionPos {
-            x: (long >> 42) as i32,
-            y: (long << 44 >> 44) as i32,
-            z: (long << 22 >> 42) as i32,
-        })
-    }
-}
-
-impl AzaleaWrite for BlockPos {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         let mut val: u64 = 0;
         val |= ((self.x as u64) & PACKED_X_MASK) << X_OFFSET;
         val |= (self.y as u64) & PACKED_Y_MASK;
@@ -699,17 +1001,31 @@ impl AzaleaWrite for BlockPos {
     }
 }
 
-impl AzaleaWrite for GlobalPos {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
-        ResourceLocation::azalea_write(&self.world, buf)?;
+impl AzBuf for GlobalPos {
+    fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
+        Ok(GlobalPos {
+            dimension: Identifier::azalea_read(buf)?,
+            pos: BlockPos::azalea_read(buf)?,
+        })
+    }
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
+        Identifier::azalea_write(&self.dimension, buf)?;
         BlockPos::azalea_write(&self.pos, buf)?;
 
         Ok(())
     }
 }
 
-impl AzaleaWrite for ChunkSectionPos {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
+impl AzBuf for ChunkSectionPos {
+    fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
+        let long = i64::azalea_read(buf)?;
+        Ok(ChunkSectionPos {
+            x: (long >> 42) as i32,
+            y: (long << 44 >> 44) as i32,
+            z: (long << 22 >> 42) as i32,
+        })
+    }
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         let long = (((self.x & 0x3FFFFF) as i64) << 42)
             | (self.y & 0xFFFFF) as i64
             | (((self.z & 0x3FFFFF) as i64) << 20);

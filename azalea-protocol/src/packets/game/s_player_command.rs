@@ -1,24 +1,23 @@
 use azalea_buf::AzBuf;
 use azalea_protocol_macros::ServerboundGamePacket;
+use azalea_core::entity_id::MinecraftEntityId;
 
-#[derive(Clone, Debug, AzBuf, ServerboundGamePacket)]
+#[derive(AzBuf, Clone, Debug, PartialEq, ServerboundGamePacket)]
 pub struct ServerboundPlayerCommand {
     #[var]
-    pub id: u32,
+    pub id: MinecraftEntityId,
     pub action: Action,
     #[var]
     pub data: u32,
 }
 
-#[derive(AzBuf, Clone, Copy, Debug)]
+#[derive(AzBuf, Clone, Copy, Debug, PartialEq)]
 pub enum Action {
-    PressShiftKey = 0,
-    ReleaseShiftKey = 1,
-    StopSleeping = 2,
-    StartSprinting = 3,
-    StopSprinting = 4,
-    StartRidingJump = 5,
-    StopRidingJump = 6,
-    OpenInventory = 7,
-    StartFallFlying = 8,
+    StopSleeping,
+    StartSprinting,
+    StopSprinting,
+    StartRidingJump,
+    StopRidingJump,
+    OpenInventory,
+    StartFallFlying,
 }

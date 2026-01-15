@@ -1,27 +1,33 @@
-use std::fmt::Display;
+use std::fmt::{self, Display};
 
-use serde::{ser::SerializeMap, Serialize, Serializer, __private::ser::FlatMapSerializer};
+use serde::{Serialize, Serializer, ser::SerializeMap};
 
-use crate::{base_component::BaseComponent, style::ChatFormatting, FormattedText};
+use crate::{
+    FormattedText,
+    base_component::BaseComponent,
+    style::{ChatFormatting, Style, TextColor},
+};
 
 /// A component that contains text that's the same in all locales.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextComponent {
     pub base: BaseComponent,
     pub text: String,
 }
-
 impl Serialize for TextComponent {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
+        if self.base == BaseComponent::default() {
+            return serializer.serialize_str(&self.text);
+        }
+
         let mut state = serializer.serialize_map(None)?;
         state.serialize_entry("text", &self.text)?;
-        Serialize::serialize(&self.base, FlatMapSerializer(&mut state))?;
-        if !self.base.siblings.is_empty() {
-            state.serialize_entry("extra", &self.base.siblings)?;
-        }
+
+        self.base.serialize_map::<S>(&mut state)?;
+
         state.end()
     }
 }
@@ -54,10 +60,16 @@ const LEGACY_FORMATTING_CODE_SYMBOL: char = '§';
 /// Technically in Minecraft this is done when displaying the text, but AFAIK
 /// it's the same as just doing it in TextComponent
 pub fn legacy_color_code_to_text_component(legacy_color_code: &str) -> TextComponent {
+    if legacy_color_code.is_empty() {
+        return TextComponent::new("");
+    }
+
     let mut components: Vec<TextComponent> = Vec::with_capacity(1);
     // iterate over legacy_color_code, if it starts with LEGACY_COLOR_CODE_SYMBOL
     // then read the next character and get the style from that otherwise, add
     // the character to the text
+
+    let mut cur_component = TextComponent::new("");
 
     // we don't use a normal for loop since we need to be able to skip after reading
     // the formatter code symbol
@@ -69,36 +81,43 @@ pub fn legacy_color_code_to_text_component(legacy_color_code: &str) -> TextCompo
                 i += 1;
                 continue;
             };
-            if let Some(formatter) = ChatFormatting::from_code(formatting_code) {
-                if components.is_empty() || !components.last().unwrap().text.is_empty() {
-                    components.push(TextComponent::new("".to_string()));
-                }
+            if formatting_code == '#' {
+                let color = legacy_color_code
+                    .chars()
+                    .skip(i + 1)
+                    // 7 to include the #
+                    .take(7)
+                    .collect::<String>();
 
-                let style = &mut components.last_mut().unwrap().base.style;
-                // if the formatter is a reset, then we need to reset the style to the default
-                style.apply_formatting(&formatter);
+                if !cur_component.text.is_empty() {
+                    // we need to split this into a new component
+                    components.push(cur_component.clone());
+                    cur_component.text = "".to_owned();
+                };
+                cur_component.base.style.color = TextColor::parse(&color);
+
+                i += 6;
+            } else if let Some(formatter) = ChatFormatting::from_code(formatting_code) {
+                if !cur_component.text.is_empty() || formatter == ChatFormatting::Reset {
+                    // we need to split this into a new component
+                    components.push(cur_component.clone());
+                    cur_component.text = "".to_owned();
+                };
+                cur_component.base.style.apply_formatting(&formatter);
             }
             i += 1;
         } else {
-            if components.is_empty() {
-                components.push(TextComponent::new("".to_string()));
-            }
-            components
-                .last_mut()
-                .unwrap()
+            cur_component
                 .text
                 .push(legacy_color_code.chars().nth(i).unwrap());
         };
         i += 1;
     }
 
-    if components.is_empty() {
-        return TextComponent::new("".to_string());
-    }
+    components.push(cur_component);
 
-    // create the final component by using the first one as the base, and then
-    // adding the rest as siblings
-    let mut final_component = components.remove(0);
+    // create the final component by adding all of the components as siblings
+    let mut final_component = TextComponent::new("");
     for component in components {
         final_component.base.siblings.push(component.get());
     }
@@ -107,7 +126,8 @@ pub fn legacy_color_code_to_text_component(legacy_color_code: &str) -> TextCompo
 }
 
 impl TextComponent {
-    pub fn new(text: String) -> Self {
+    pub fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
         // if it contains a LEGACY_FORMATTING_CODE_SYMBOL, format it
         if text.contains(LEGACY_FORMATTING_CODE_SYMBOL) {
             legacy_color_code_to_text_component(&text)
@@ -122,10 +142,14 @@ impl TextComponent {
     fn get(self) -> FormattedText {
         FormattedText::Text(self)
     }
+    pub fn with_style(mut self, style: Style) -> Self {
+        *self.base.style = style;
+        self
+    }
 }
 
 impl Display for TextComponent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // this contains the final string will all the ansi escape codes
         for component in FormattedText::Text(self.clone()).into_iter() {
             let component_text = match &component {
@@ -146,9 +170,9 @@ mod tests {
     use crate::style::Ansi;
 
     #[test]
-    fn test_hypixel_motd() {
+    fn test_hypixel_motd_ansi() {
         let component =
-            TextComponent::new("§aHypixel Network  §c[1.8-1.18]\n§b§lHAPPY HOLIDAYS".to_string())
+            TextComponent::new("§aHypixel Network  §c[1.8-1.18]\n§b§lHAPPY HOLIDAYS".to_owned())
                 .get();
         assert_eq!(
             component.to_ansi(),
@@ -164,13 +188,47 @@ mod tests {
     }
 
     #[test]
+    fn test_hypixel_motd_html() {
+        let component =
+            TextComponent::new("§aHypixel Network  §c[1.8-1.18]\n§b§lHAPPY HOLIDAYS".to_owned())
+                .get();
+
+        assert_eq!(
+            component.to_html(),
+            format!(
+                "{GREEN}Hypixel Network  {END_SPAN}{RED}[1.8-1.18]<br>{END_SPAN}{BOLD_AQUA}HAPPY HOLIDAYS{END_SPAN}",
+                END_SPAN = "</span>",
+                GREEN = "<span style=\"color:#55FF55;\">",
+                RED = "<span style=\"color:#FF5555;\">",
+                BOLD_AQUA = "<span style=\"color:#55FFFF;font-weight:bold;\">",
+            )
+        );
+    }
+
+    #[test]
+    fn test_xss_html() {
+        let component = TextComponent::new("§a<b>&\n§b</b>".to_owned()).get();
+
+        assert_eq!(
+            component.to_html(),
+            format!(
+                "{GREEN}&lt;b&gt;&amp;<br>{END_SPAN}{AQUA}&lt;/b&gt;{END_SPAN}",
+                END_SPAN = "</span>",
+                GREEN = "<span style=\"color:#55FF55;\">",
+                AQUA = "<span style=\"color:#55FFFF;\">",
+            )
+        );
+    }
+
+    #[test]
     fn test_legacy_color_code_to_component() {
-        let component = TextComponent::new("§lHello §r§1w§2o§3r§4l§5d".to_string()).get();
+        let component = TextComponent::new("§lHello §r§1w§2o§3r§4l§5d".to_owned()).get();
         assert_eq!(
             component.to_ansi(),
             format!(
-                "{BOLD}Hello {RESET}{DARK_BLUE}w{DARK_GREEN}o{DARK_AQUA}r{DARK_RED}l{DARK_PURPLE}d{RESET}",
+                "{BOLD}{WHITE}Hello {RESET}{DARK_BLUE}w{DARK_GREEN}o{DARK_AQUA}r{DARK_RED}l{DARK_PURPLE}d{RESET}",
                 BOLD = Ansi::BOLD,
+                WHITE = Ansi::rgb(ChatFormatting::White.color().unwrap()),
                 RESET = Ansi::RESET,
                 DARK_BLUE = Ansi::rgb(ChatFormatting::DarkBlue.color().unwrap()),
                 DARK_GREEN = Ansi::rgb(ChatFormatting::DarkGreen.color().unwrap()),
@@ -178,6 +236,28 @@ mod tests {
                 DARK_RED = Ansi::rgb(ChatFormatting::DarkRed.color().unwrap()),
                 DARK_PURPLE = Ansi::rgb(ChatFormatting::DarkPurple.color().unwrap())
             )
+        );
+    }
+
+    #[test]
+    fn test_legacy_color_code_with_rgb() {
+        let component = TextComponent::new("§#Ff0000This is a test message".to_owned()).get();
+        assert_eq!(
+            component.to_ansi(),
+            format!(
+                "{RED}This is a test message{RESET}",
+                RED = Ansi::rgb(0xff0000),
+                RESET = Ansi::RESET
+            )
+        );
+    }
+
+    #[test]
+    fn test_serialize_to_json() {
+        let component = TextComponent::new("Hello §aworld".to_owned()).get();
+        assert_eq!(
+            serde_json::to_string(&component).unwrap(),
+            "{\"text\":\"\",\"extra\":[\"Hello \",{\"text\":\"world\",\"color\":\"#55FF55\"}]}"
         );
     }
 }

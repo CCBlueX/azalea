@@ -1,4 +1,8 @@
-use std::ops::{Add, Mul};
+use std::{
+    hash::{Hash, Hasher},
+    mem::transmute,
+    ops::{Add, Mul},
+};
 
 use azalea_core::position::BlockPos;
 
@@ -7,11 +11,14 @@ use azalea_core::position::BlockPos;
 /// This fits in 64 bits, so it's more efficient than a BlockPos in some cases.
 ///
 /// The X and Z are limited to ±32k.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
 pub struct RelBlockPos {
-    pub x: i16,
-    /// Note that the y isn't relative.
+    /// The actual non-relative Y coordinate of the block.
     pub y: i32,
+    /// The X coordinate of the block, relative to some origin.
+    pub x: i16,
+    /// The Y coordinate of the block, relative to some origin.
     pub z: i16,
 }
 
@@ -21,7 +28,7 @@ impl RelBlockPos {
     }
 
     #[inline]
-    pub fn new(x: i16, y: i32, z: i16) -> Self {
+    pub const fn new(x: i16, y: i32, z: i16) -> Self {
         Self { x, y, z }
     }
 
@@ -88,6 +95,12 @@ impl RelBlockPos {
             z: self.z,
         }
     }
+
+    #[inline]
+    pub fn as_u64(self) -> u64 {
+        // SAFETY: RelBlockPos can be represented as a u64
+        unsafe { transmute::<Self, u64>(self) }
+    }
 }
 
 impl Add<RelBlockPos> for RelBlockPos {
@@ -110,5 +123,11 @@ impl Mul<i16> for RelBlockPos {
             y: self.y * rhs as i32,
             z: self.z * rhs,
         }
+    }
+}
+
+impl Hash for RelBlockPos {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_u64().hash(state);
     }
 }

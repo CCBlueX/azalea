@@ -1,19 +1,9 @@
-use std::sync::Arc;
+use std::{mem, ops::Deref, sync::Arc};
 
-use azalea_brigadier::{
-    arguments::integer_argument_type::integer,
-    builder::{literal_argument_builder::literal, required_argument_builder::argument},
-    command_dispatcher::CommandDispatcher,
-    context::CommandContext,
-};
+use azalea_brigadier::prelude::*;
 use bevy_app::App;
-use bevy_ecs::{
-    component::Component,
-    query::With,
-    system::{Query, Resource, RunSystemOnce},
-    world::{FromWorld, World},
-};
-use parking_lot::Mutex;
+use bevy_ecs::{prelude::*, system::RunSystemOnce};
+use parking_lot::RwLock;
 
 #[test]
 fn bevy_app() {
@@ -99,7 +89,7 @@ impl DispatchStorage {
                 assert_eq!(result, Ok(0));
 
                 // Query the World for the spawned entity
-                let mut world = source.lock();
+                let mut world = source.write();
                 let mut query = world.query_filtered::<(), With<SpawnedEntity>>();
 
                 // Ensure only one entity was spawned
@@ -119,7 +109,7 @@ impl DispatchStorage {
                 assert_eq!(result, Ok(0));
 
                 // Query the World for spawned entities
-                let mut world = source.lock();
+                let mut world = source.write();
                 let mut query = world.query_filtered::<(), With<SpawnedEntity>>();
 
                 // Ensure three additional entities were spawned
@@ -141,7 +131,7 @@ impl DispatchStorage {
     ///
     /// Spawns an entity with the [`SpawnedEntity`] component.
     fn command_spawn_entity(context: &CommandContext<WorldAccessor>) -> i32 {
-        context.source.lock().spawn(SpawnedEntity);
+        context.source.write().spawn(SpawnedEntity);
 
         0
     }
@@ -150,11 +140,10 @@ impl DispatchStorage {
     ///
     /// Spawns a number of entities with the [`SpawnedEntity`] component.
     fn command_spawn_entity_num(context: &CommandContext<WorldAccessor>) -> i32 {
-        let num = context.argument("entities").unwrap();
-        let num = *num.downcast_ref::<i32>().unwrap();
+        let num = get_integer(context, "entities").unwrap();
 
         for _ in 0..num {
-            context.source.lock().spawn(SpawnedEntity);
+            context.source.write().spawn(SpawnedEntity);
         }
 
         0
@@ -170,30 +159,30 @@ impl DispatchStorage {
 /// access from inside a [`CommandDispatcher`].
 #[derive(Clone)]
 struct WorldAccessor {
-    world: Arc<Mutex<World>>,
+    world: Arc<RwLock<World>>,
 }
 
 impl WorldAccessor {
     /// Create a new empty [`WorldAccessor`].
     fn empty() -> Self {
         Self {
-            world: Arc::new(Mutex::new(World::new())),
+            world: Arc::new(RwLock::new(World::new())),
         }
     }
 
     /// Swap the internal [`World`] with the given one.
     fn swap(&mut self, world: &mut World) {
-        std::mem::swap(&mut *self.lock(), world);
+        mem::swap(&mut *self.write(), world);
     }
 }
 
 /// A marker [`Component`] used to test spawning entities from the dispatcher.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Component)]
+#[derive(Clone, Component, Copy, Debug, Default, Eq, Hash, PartialEq)]
 struct SpawnedEntity;
 
 /// Implemented for convenience.
-impl std::ops::Deref for WorldAccessor {
-    type Target = Arc<Mutex<World>>;
+impl Deref for WorldAccessor {
+    type Target = Arc<RwLock<World>>;
     fn deref(&self) -> &Self::Target {
         &self.world
     }

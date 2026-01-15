@@ -1,11 +1,11 @@
-use std::io::{Cursor, Write};
+use std::io::{self, Cursor, Write};
 
 use azalea_buf::{AzBuf, BufReadError};
-use azalea_buf::{AzaleaRead, AzaleaWrite};
 use azalea_core::bitset::FixedBitSet;
+use azalea_entity::PlayerAbilities;
 use azalea_protocol_macros::ClientboundGamePacket;
 
-#[derive(Clone, Debug, AzBuf, ClientboundGamePacket)]
+#[derive(AzBuf, ClientboundGamePacket, Clone, Debug, PartialEq)]
 pub struct ClientboundPlayerAbilities {
     pub flags: PlayerAbilitiesFlags,
     pub flying_speed: f32,
@@ -13,7 +13,7 @@ pub struct ClientboundPlayerAbilities {
     pub walking_speed: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlayerAbilitiesFlags {
     pub invulnerable: bool,
     pub flying: bool,
@@ -21,9 +21,9 @@ pub struct PlayerAbilitiesFlags {
     pub instant_break: bool,
 }
 
-impl AzaleaRead for PlayerAbilitiesFlags {
+impl AzBuf for PlayerAbilitiesFlags {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let set = FixedBitSet::<{ 4_usize.div_ceil(8) }>::azalea_read(buf)?;
+        let set = FixedBitSet::<4>::azalea_read(buf)?;
         Ok(PlayerAbilitiesFlags {
             invulnerable: set.index(0),
             flying: set.index(1),
@@ -31,11 +31,8 @@ impl AzaleaRead for PlayerAbilitiesFlags {
             instant_break: set.index(3),
         })
     }
-}
-
-impl AzaleaWrite for PlayerAbilitiesFlags {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
-        let mut set = FixedBitSet::<{ 4_usize.div_ceil(8) }>::new();
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
+        let mut set = FixedBitSet::<4>::new();
         if self.invulnerable {
             set.set(0);
         }
@@ -49,5 +46,18 @@ impl AzaleaWrite for PlayerAbilitiesFlags {
             set.set(3);
         }
         set.azalea_write(buf)
+    }
+}
+
+impl From<&ClientboundPlayerAbilities> for PlayerAbilities {
+    fn from(packet: &ClientboundPlayerAbilities) -> Self {
+        Self {
+            invulnerable: packet.flags.invulnerable,
+            flying: packet.flags.flying,
+            can_fly: packet.flags.can_fly,
+            instant_break: packet.flags.instant_break,
+            flying_speed: packet.flying_speed,
+            walking_speed: packet.walking_speed,
+        }
     }
 }

@@ -1,26 +1,28 @@
-use std::io::{Cursor, Write};
+use std::io::{self, Cursor, Write};
 
-use azalea_buf::{AzBuf, AzaleaRead, AzaleaReadVar, AzaleaWrite, AzaleaWriteVar, BufReadError};
-use azalea_core::{bitset::FixedBitSet, resource_location::ResourceLocation};
+use azalea_buf::{AzBuf, AzBufVar, BufReadError};
+use azalea_core::bitset::FixedBitSet;
 use azalea_protocol_macros::ClientboundGamePacket;
+use azalea_registry::identifier::Identifier;
 use tracing::warn;
 
-#[derive(Clone, Debug, AzBuf, ClientboundGamePacket)]
+#[derive(AzBuf, ClientboundGamePacket, Clone, Debug, PartialEq)]
 pub struct ClientboundCommands {
     pub entries: Vec<BrigadierNodeStub>,
     #[var]
     pub root_index: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BrigadierNodeStub {
     pub is_executable: bool,
     pub children: Vec<u32>,
     pub redirect_node: Option<u32>,
     pub node_type: NodeType,
+    pub is_restricted: bool,
 }
 
-#[derive(Debug, Clone, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct BrigadierNumber<T> {
     pub min: Option<T>,
     pub max: Option<T>,
@@ -44,9 +46,9 @@ impl<T: PartialEq> PartialEq for BrigadierNumber<T> {
     }
 }
 
-impl<T: AzaleaRead> AzaleaRead for BrigadierNumber<T> {
+impl<T: AzBuf> AzBuf for BrigadierNumber<T> {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let flags = FixedBitSet::<{ 2_usize.div_ceil(8) }>::azalea_read(buf)?;
+        let flags = FixedBitSet::<2>::azalea_read(buf)?;
         let min = if flags.index(0) {
             Some(T::azalea_read(buf)?)
         } else {
@@ -59,10 +61,8 @@ impl<T: AzaleaRead> AzaleaRead for BrigadierNumber<T> {
         };
         Ok(BrigadierNumber { min, max })
     }
-}
-impl<T: AzaleaWrite> AzaleaWrite for BrigadierNumber<T> {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
-        let mut flags = FixedBitSet::<{ 2_usize.div_ceil(8) }>::new();
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
+        let mut flags = FixedBitSet::<2>::new();
         if self.min.is_some() {
             flags.set(0);
         }
@@ -80,7 +80,7 @@ impl<T: AzaleaWrite> AzaleaWrite for BrigadierNumber<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy, AzBuf, PartialEq, Eq)]
+#[derive(AzBuf, Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BrigadierString {
     /// Reads a single word
     SingleWord = 0,
@@ -91,7 +91,8 @@ pub enum BrigadierString {
     GreedyPhrase = 2,
 }
 
-#[derive(Debug, Clone, AzBuf, PartialEq)]
+// see ArgumentTypeInfos.java
+#[derive(AzBuf, Clone, Debug, PartialEq)]
 pub enum BrigadierParser {
     Bool,
     Float(BrigadierNumber<f32>),
@@ -110,6 +111,7 @@ pub enum BrigadierParser {
     ItemStack,
     ItemPredicate,
     Color,
+    HexColor,
     FormattedText,
     Style,
     Message,
@@ -128,7 +130,7 @@ pub enum BrigadierParser {
     Team,
     ItemSlot,
     ItemSlots,
-    ResourceLocation,
+    Identifier,
     Function,
     EntityAnchor,
     IntRange,
@@ -136,36 +138,36 @@ pub enum BrigadierParser {
     Dimension,
     GameMode,
     Time { min: i32 },
-    ResourceOrTag { registry_key: ResourceLocation },
-    ResourceOrTagKey { registry_key: ResourceLocation },
-    Resource { registry_key: ResourceLocation },
-    ResourceKey { registry_key: ResourceLocation },
+    ResourceOrTag { registry_key: Identifier },
+    ResourceOrTagKey { registry_key: Identifier },
+    Resource { registry_key: Identifier },
+    ResourceKey { registry_key: Identifier },
+    ResourceSelector { registry_key: Identifier },
     TemplateMirror,
     TemplateRotation,
     Heightmap,
     LootTable,
     LootPredicate,
     LootModifier,
+    Dialog,
     Uuid,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EntityParser {
     pub single: bool,
     pub players_only: bool,
 }
-impl AzaleaRead for EntityParser {
+impl AzBuf for EntityParser {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let flags = FixedBitSet::<{ 2_usize.div_ceil(8) }>::azalea_read(buf)?;
+        let flags = FixedBitSet::<2>::azalea_read(buf)?;
         Ok(EntityParser {
             single: flags.index(0),
             players_only: flags.index(1),
         })
     }
-}
-impl AzaleaWrite for EntityParser {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
-        let mut flags = FixedBitSet::<{ 2_usize.div_ceil(8) }>::new();
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
+        let mut flags = FixedBitSet::<2>::new();
         if self.single {
             flags.set(0);
         }
@@ -178,17 +180,20 @@ impl AzaleaWrite for EntityParser {
 }
 
 // TODO: BrigadierNodeStub should have more stuff
-impl AzaleaRead for BrigadierNodeStub {
+impl AzBuf for BrigadierNodeStub {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let flags = FixedBitSet::<{ 8_usize.div_ceil(8) }>::azalea_read(buf)?;
-        if flags.index(5) || flags.index(6) || flags.index(7) {
-            warn!("Warning: The flags from a Brigadier node are over 31. This is probably a bug.",);
+        let flags = FixedBitSet::<8>::azalea_read(buf)?;
+        if flags.index(6) || flags.index(7) {
+            warn!(
+                "The flags from a Brigadier node are over 63. This is a bug, BrigadierParser probably needs updating.",
+            );
         }
 
         let node_type = u8::from(flags.index(0)) + (u8::from(flags.index(1)) * 2);
         let is_executable = flags.index(2);
         let has_redirect = flags.index(3);
         let has_suggestions_type = flags.index(4);
+        let is_restricted = flags.index(5);
 
         let children = Vec::<u32>::azalea_read_var(buf)?;
         let redirect_node = if has_redirect {
@@ -202,11 +207,11 @@ impl AzaleaRead for BrigadierNodeStub {
             let name = String::azalea_read(buf)?;
             let parser = BrigadierParser::azalea_read(buf)?;
             let suggestions_type = if has_suggestions_type {
-                Some(ResourceLocation::azalea_read(buf)?)
+                Some(Identifier::azalea_read(buf)?)
             } else {
                 None
             };
-            let node = BrigadierNodeStub {
+            Ok(BrigadierNodeStub {
                 is_executable,
                 children,
                 redirect_node,
@@ -215,31 +220,31 @@ impl AzaleaRead for BrigadierNodeStub {
                     parser,
                     suggestions_type,
                 },
-            };
-            return Ok(node);
+                is_restricted,
+            })
         }
         // literal node
         else if node_type == 1 {
             let name = String::azalea_read(buf)?;
-            return Ok(BrigadierNodeStub {
+            Ok(BrigadierNodeStub {
                 is_executable,
                 children,
                 redirect_node,
                 node_type: NodeType::Literal { name },
-            });
+                is_restricted,
+            })
+        } else {
+            Ok(BrigadierNodeStub {
+                is_executable,
+                children,
+                redirect_node,
+                node_type: NodeType::Root,
+                is_restricted,
+            })
         }
-        Ok(BrigadierNodeStub {
-            is_executable,
-            children,
-            redirect_node,
-            node_type: NodeType::Root,
-        })
     }
-}
-
-impl AzaleaWrite for BrigadierNodeStub {
-    fn azalea_write(&self, buf: &mut impl Write) -> Result<(), std::io::Error> {
-        let mut flags = FixedBitSet::<{ 4_usize.div_ceil(8) }>::new();
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
+        let mut flags = FixedBitSet::<4>::new();
         if self.is_executable {
             flags.set(2);
         }
@@ -298,7 +303,7 @@ impl AzaleaWrite for BrigadierNodeStub {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum NodeType {
     Root,
     Literal {
@@ -307,7 +312,7 @@ pub enum NodeType {
     Argument {
         name: String,
         parser: BrigadierParser,
-        suggestions_type: Option<ResourceLocation>,
+        suggestions_type: Option<Identifier>,
     },
 }
 
@@ -332,6 +337,7 @@ mod tests {
             children: vec![1, 2],
             redirect_node: None,
             node_type: NodeType::Root,
+            is_restricted: false,
         };
         let mut buf = Vec::new();
         data.azalea_write(&mut buf).unwrap();
@@ -347,8 +353,9 @@ mod tests {
             children: vec![],
             redirect_node: None,
             node_type: NodeType::Literal {
-                name: "String".to_string(),
+                name: "String".to_owned(),
             },
+            is_restricted: false,
         };
         let mut buf = Vec::new();
         data.azalea_write(&mut buf).unwrap();
@@ -364,10 +371,11 @@ mod tests {
             children: vec![6, 9],
             redirect_node: Some(5),
             node_type: NodeType::Argument {
-                name: "position".to_string(),
+                name: "position".to_owned(),
                 parser: BrigadierParser::Vec3,
-                suggestions_type: Some(ResourceLocation::new("minecraft:test_suggestion")),
+                suggestions_type: Some(Identifier::new("minecraft:test_suggestion")),
             },
+            is_restricted: false,
         };
         let mut buf = Vec::new();
         data.azalea_write(&mut buf).unwrap();

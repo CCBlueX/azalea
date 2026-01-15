@@ -138,7 +138,7 @@ pub fn generate(input: &DeclareMenus) -> TokenStream {
                 }
             }
 
-            pub fn from_kind(kind: azalea_registry::MenuKind) -> Self {
+            pub fn from_kind(kind: azalea_registry::builtin::MenuKind) -> Self {
                 match kind {
                     #kind_match_variants
                 }
@@ -174,14 +174,18 @@ pub fn generate(input: &DeclareMenus) -> TokenStream {
                 })
             }
 
-            /// Get the range of slot indexes that contain the player's inventory. This may be different for each menu.
+            /// Get the range of slot indexes that contain the player's inventory.
+            ///
+            /// This may be different for each menu.
             pub fn player_slots_range(&self) -> RangeInclusive<usize> {
                 match self {
                     #player_slots_range_match_variants
                 }
             }
 
-            /// Get the range of slot indexes that contain the player's hotbar. This may be different for each menu.
+            /// Get the range of slot indexes that contain the player's hotbar.
+            ///
+            /// This may be different for each menu.
             ///
             /// ```
             /// # let inventory = azalea_inventory::Menu::Player(azalea_inventory::Player::default());
@@ -192,7 +196,9 @@ pub fn generate(input: &DeclareMenus) -> TokenStream {
                 ((*self.player_slots_range().end() - 8)..=*self.player_slots_range().end())
             }
 
-            /// Get the range of slot indexes that contain the player's inventory, not including the hotbar. This may be different for each menu.
+            /// Get the range of slot indexes that contain the player's inventory, not including the hotbar.
+            ///
+            /// This may be different for each menu.
             pub fn player_slots_without_hotbar_range(&self) -> RangeInclusive<usize> {
                 (*self.player_slots_range().start()..=*self.player_slots_range().end() - 9)
             }
@@ -269,8 +275,8 @@ pub fn generate_match_variant_for_len(menu: &Menu) -> TokenStream {
 }
 
 pub fn generate_match_variant_for_kind(menu: &Menu) -> TokenStream {
-    // azalea_registry::MenuKind::Generic9x3 => Menu::Generic9x3 { contents:
-    // Default::default(), player: Default::default() },
+    // azalea_registry::builtin::MenuKind::Generic9x3 => Menu::Generic9x3 {
+    // contents: Default::default(), player: Default::default() },
 
     let menu_name = &menu.name;
     let menu_field_names = if menu.name == "Player" {
@@ -286,7 +292,7 @@ pub fn generate_match_variant_for_kind(menu: &Menu) -> TokenStream {
     };
 
     quote! {
-        azalea_registry::MenuKind::#menu_name => Menu::#menu_name #menu_field_names,
+        azalea_registry::builtin::MenuKind::#menu_name => Menu::#menu_name #menu_field_names,
     }
 }
 

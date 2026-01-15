@@ -2,12 +2,14 @@ use std::{collections::HashMap, fmt, sync::LazyLock};
 
 #[cfg(feature = "azalea-buf")]
 use azalea_buf::AzBuf;
-use serde::{ser::SerializeStruct, Serialize, Serializer};
+use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
 #[cfg(feature = "simdnbt")]
 use simdnbt::owned::{NbtCompound, NbtTag};
 
-#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+use crate::{click_event::ClickEvent, hover_event::HoverEvent};
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct TextColor {
     pub value: u32,
     pub name: Option<String>,
@@ -18,33 +20,28 @@ impl Serialize for TextColor {
     where
         S: Serializer,
     {
-        serializer.serialize_str(
-            &self
-                .name
-                .as_ref()
-                .map(|n| n.to_ascii_lowercase())
-                .unwrap_or_else(|| self.format()),
-        )
+        serializer.serialize_str(&self.serialize())
     }
 }
 
 #[cfg(feature = "simdnbt")]
 impl simdnbt::ToNbtTag for TextColor {
     fn to_nbt_tag(self) -> simdnbt::owned::NbtTag {
-        self.name
-            .map(|n| NbtTag::String(n.to_ascii_lowercase().into()))
-            .unwrap_or_else(|| NbtTag::Int(self.value as i32))
+        NbtTag::String(self.serialize().into())
     }
 }
 
 impl TextColor {
-    pub fn parse(value: String) -> Option<TextColor> {
+    /// Parse a text component in the same way that Minecraft does.
+    ///
+    /// This supports named colors and hex codes.
+    pub fn parse(value: &str) -> Option<TextColor> {
         if value.starts_with('#') {
             let n = value.chars().skip(1).collect::<String>();
             let n = u32::from_str_radix(&n, 16).ok()?;
             return Some(TextColor::from_rgb(n));
         }
-        let color_option = NAMED_COLORS.get(&value.to_ascii_uppercase());
+        let color_option = NAMED_COLORS.get(&value.to_ascii_lowercase());
         if let Some(color) = color_option {
             return Some(color.clone());
         }
@@ -65,7 +62,7 @@ static LEGACY_FORMAT_TO_COLOR: LazyLock<HashMap<&'static ChatFormatting, TextCol
                     formatter,
                     TextColor {
                         value: formatter.color().unwrap(),
-                        name: Some(formatter.name().to_string()),
+                        name: Some(formatter.name().to_owned()),
                     },
                 );
             }
@@ -86,6 +83,7 @@ impl Ansi {
     pub const ITALIC: &'static str = "\u{1b}[3m";
     pub const UNDERLINED: &'static str = "\u{1b}[4m";
     pub const STRIKETHROUGH: &'static str = "\u{1b}[9m";
+    // "Conceal or hide"
     pub const OBFUSCATED: &'static str = "\u{1b}[8m";
     pub const RESET: &'static str = "\u{1b}[m";
 
@@ -99,7 +97,7 @@ impl Ansi {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "azalea-buf", derive(AzBuf))]
 pub enum ChatFormatting {
     Black,
@@ -154,28 +152,28 @@ impl ChatFormatting {
 
     pub fn name(&self) -> &'static str {
         match self {
-            ChatFormatting::Black => "BLACK",
-            ChatFormatting::DarkBlue => "DARK_BLUE",
-            ChatFormatting::DarkGreen => "DARK_GREEN",
-            ChatFormatting::DarkAqua => "DARK_AQUA",
-            ChatFormatting::DarkRed => "DARK_RED",
-            ChatFormatting::DarkPurple => "DARK_PURPLE",
-            ChatFormatting::Gold => "GOLD",
-            ChatFormatting::Gray => "GRAY",
-            ChatFormatting::DarkGray => "DARK_GRAY",
-            ChatFormatting::Blue => "BLUE",
-            ChatFormatting::Green => "GREEN",
-            ChatFormatting::Aqua => "AQUA",
-            ChatFormatting::Red => "RED",
-            ChatFormatting::LightPurple => "LIGHT_PURPLE",
-            ChatFormatting::Yellow => "YELLOW",
-            ChatFormatting::White => "WHITE",
-            ChatFormatting::Obfuscated => "OBFUSCATED",
-            ChatFormatting::Strikethrough => "STRIKETHROUGH",
-            ChatFormatting::Bold => "BOLD",
-            ChatFormatting::Underline => "UNDERLINE",
-            ChatFormatting::Italic => "ITALIC",
-            ChatFormatting::Reset => "RESET",
+            ChatFormatting::Black => "black",
+            ChatFormatting::DarkBlue => "dark_blue",
+            ChatFormatting::DarkGreen => "dark_green",
+            ChatFormatting::DarkAqua => "dark_aqua",
+            ChatFormatting::DarkRed => "dark_red",
+            ChatFormatting::DarkPurple => "dark_purple",
+            ChatFormatting::Gold => "gold",
+            ChatFormatting::Gray => "gray",
+            ChatFormatting::DarkGray => "dark_gray",
+            ChatFormatting::Blue => "blue",
+            ChatFormatting::Green => "green",
+            ChatFormatting::Aqua => "aqua",
+            ChatFormatting::Red => "red",
+            ChatFormatting::LightPurple => "light_purple",
+            ChatFormatting::Yellow => "yellow",
+            ChatFormatting::White => "white",
+            ChatFormatting::Obfuscated => "obfuscated",
+            ChatFormatting::Strikethrough => "strikethrough",
+            ChatFormatting::Bold => "bold",
+            ChatFormatting::Underline => "underline",
+            ChatFormatting::Italic => "italic",
+            ChatFormatting::Reset => "reset",
         }
     }
 
@@ -252,7 +250,7 @@ impl ChatFormatting {
             ChatFormatting::DarkBlue => Some(170),
             ChatFormatting::DarkGreen => Some(43520),
             ChatFormatting::DarkAqua => Some(43690),
-            ChatFormatting::DarkRed => Some(1114112),
+            ChatFormatting::DarkRed => Some(11141120),
             ChatFormatting::DarkPurple => Some(11141290),
             ChatFormatting::Gold => Some(16755200),
             ChatFormatting::Gray => Some(11184810),
@@ -274,18 +272,22 @@ impl TextColor {
         Self { value, name }
     }
 
-    pub fn format(&self) -> String {
+    fn serialize(&self) -> String {
+        if let Some(name) = &self.name {
+            name.clone().to_ascii_lowercase()
+        } else {
+            self.format_value()
+        }
+    }
+
+    pub fn format_value(&self) -> String {
         format!("#{:06X}", self.value)
     }
 }
 
 impl fmt::Display for TextColor {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        if let Some(name) = &self.name {
-            write!(f, "{}", name.clone())
-        } else {
-            write!(f, "{}", self.format())
-        }
+        write!(f, "{}", self.serialize())
     }
 }
 
@@ -298,159 +300,120 @@ impl TryFrom<ChatFormatting> for TextColor {
             return Err(format!("{} is not a color", formatter.name()));
         }
         let color = formatter.color().unwrap_or(0);
-        Ok(Self::new(color, Some(formatter.name().to_string())))
+        Ok(Self::new(color, Some(formatter.name().to_owned())))
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Style {
-    // These are options instead of just bools because None is different than false in this case
-    pub color: Option<TextColor>,
-    pub bold: Option<bool>,
-    pub italic: Option<bool>,
-    pub underlined: Option<bool>,
-    pub strikethrough: Option<bool>,
-    pub obfuscated: Option<bool>,
-    /// Whether formatting should be reset before applying these styles
-    pub reset: bool,
+macro_rules! define_style_struct {
+    ($($(#[$doc:meta])* $field:ident : $type:ty),* $(,)?) => {
+        #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+        #[non_exhaustive]
+        pub struct Style {
+            $(
+                #[serde(skip_serializing_if = "Option::is_none")]
+                $(#[$doc])*
+                pub $field: Option<$type>,
+            )*
+        }
+
+        impl Style {
+            $(
+                pub fn $field(mut self, value: impl Into<Option<$type>>) -> Self {
+                    self.$field = value.into();
+                    self
+                }
+            )*
+
+            pub fn serialize_map<S>(&self, state: &mut S::SerializeMap) -> Result<(), S::Error>
+            where
+                S: serde::Serializer,
+            {
+                $(
+                    if let Some(value) = &self.$field {
+                        state.serialize_entry(stringify!($field), value)?;
+                    }
+                )*
+                Ok(())
+            }
+
+            /// Apply another style to this one
+            pub fn apply(&mut self, style: &Style) {
+                $(
+                    if let Some(value) = &style.$field {
+                        self.$field = Some(value.clone());
+                    }
+                )*
+            }
+        }
+
+        #[cfg(feature = "simdnbt")]
+        impl simdnbt::Serialize for Style {
+            fn to_compound(self) -> NbtCompound {
+                let mut compound = NbtCompound::new();
+
+                $(
+                    if let Some(value) = self.$field {
+                        compound.insert(stringify!($field), value);
+                    }
+                )*
+
+                compound
+            }
+        }
+    };
 }
 
-fn serde_serialize_field<S: serde::ser::SerializeStruct>(
-    state: &mut S,
-    name: &'static str,
-    value: &Option<impl serde::Serialize>,
-    default: &(impl serde::Serialize + ?Sized),
-    reset: bool,
-) -> Result<(), S::Error> {
-    if let Some(value) = value {
-        state.serialize_field(name, value)?;
-    } else if reset {
-        state.serialize_field(name, default)?;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "simdnbt")]
-fn simdnbt_serialize_field(
-    compound: &mut simdnbt::owned::NbtCompound,
-    name: &'static str,
-    value: Option<impl simdnbt::ToNbtTag>,
-    default: impl simdnbt::ToNbtTag,
-    reset: bool,
-) {
-    if let Some(value) = value {
-        compound.insert(name, value);
-    } else if reset {
-        compound.insert(name, default);
-    }
-}
-
-impl Serialize for Style {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let len = if self.reset {
-            6
-        } else {
-            usize::from(self.color.is_some())
-                + usize::from(self.bold.is_some())
-                + usize::from(self.italic.is_some())
-                + usize::from(self.underlined.is_some())
-                + usize::from(self.strikethrough.is_some())
-                + usize::from(self.obfuscated.is_some())
-        };
-        let mut state = serializer.serialize_struct("Style", len)?;
-
-        serde_serialize_field(&mut state, "color", &self.color, "white", self.reset)?;
-        serde_serialize_field(&mut state, "bold", &self.bold, &false, self.reset)?;
-        serde_serialize_field(&mut state, "italic", &self.italic, &false, self.reset)?;
-        serde_serialize_field(
-            &mut state,
-            "underlined",
-            &self.underlined,
-            &false,
-            self.reset,
-        )?;
-        serde_serialize_field(
-            &mut state,
-            "strikethrough",
-            &self.strikethrough,
-            &false,
-            self.reset,
-        )?;
-        serde_serialize_field(
-            &mut state,
-            "obfuscated",
-            &self.obfuscated,
-            &false,
-            self.reset,
-        )?;
-
-        state.end()
-    }
-}
-
-#[cfg(feature = "simdnbt")]
-impl simdnbt::Serialize for Style {
-    fn to_compound(self) -> NbtCompound {
-        let mut compound = NbtCompound::new();
-
-        simdnbt_serialize_field(&mut compound, "color", self.color, "white", self.reset);
-        simdnbt_serialize_field(&mut compound, "bold", self.bold, false, self.reset);
-        simdnbt_serialize_field(&mut compound, "italic", self.italic, false, self.reset);
-        simdnbt_serialize_field(
-            &mut compound,
-            "underlined",
-            self.underlined,
-            false,
-            self.reset,
-        );
-        simdnbt_serialize_field(
-            &mut compound,
-            "strikethrough",
-            self.strikethrough,
-            false,
-            self.reset,
-        );
-        simdnbt_serialize_field(
-            &mut compound,
-            "obfuscated",
-            self.obfuscated,
-            false,
-            self.reset,
-        );
-
-        compound
-    }
+define_style_struct! {
+    color: TextColor,
+    shadow_color: u32,
+    bold: bool,
+    italic: bool,
+    underlined: bool,
+    strikethrough: bool,
+    obfuscated: bool,
+    click_event: ClickEvent,
+    hover_event: HoverEvent,
+    insertion: String,
+    /// Represented as an `Identifier`.
+    font: String,
 }
 
 impl Style {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     pub fn empty() -> Self {
         Self::default()
     }
 
     pub fn deserialize(json: &Value) -> Style {
-        let Some(json_object) = json.as_object() else {
+        let Some(j) = json.as_object() else {
             return Style::default();
         };
-        let bold = json_object.get("bold").and_then(|v| v.as_bool());
-        let italic = json_object.get("italic").and_then(|v| v.as_bool());
-        let underlined = json_object.get("underlined").and_then(|v| v.as_bool());
-        let strikethrough = json_object.get("strikethrough").and_then(|v| v.as_bool());
-        let obfuscated = json_object.get("obfuscated").and_then(|v| v.as_bool());
-        let color: Option<TextColor> = json_object
-            .get("color")
-            .and_then(|v| v.as_str())
-            .and_then(|v| TextColor::parse(v.to_string()));
+
         Style {
-            color,
-            bold,
-            italic,
-            underlined,
-            strikethrough,
-            obfuscated,
-            ..Style::default()
+            color: j
+                .get("color")
+                .and_then(|v| v.as_str())
+                .and_then(TextColor::parse),
+            shadow_color: j
+                .get("shadow_color")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32),
+            bold: j.get("bold").and_then(|v| v.as_bool()),
+            italic: j.get("italic").and_then(|v| v.as_bool()),
+            underlined: j.get("underlined").and_then(|v| v.as_bool()),
+            strikethrough: j.get("strikethrough").and_then(|v| v.as_bool()),
+            obfuscated: j.get("obfuscated").and_then(|v| v.as_bool()),
+            // TODO: impl deserialize functions for click_event and hover_event
+            click_event: Default::default(),
+            hover_event: Default::default(),
+            insertion: j
+                .get("insertion")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_owned()),
+            font: j.get("font").and_then(|v| v.as_str()).map(|s| s.to_owned()),
         }
     }
 
@@ -465,55 +428,49 @@ impl Style {
     }
 
     /// find the necessary ansi code to get from this style to another
-    pub fn compare_ansi(&self, after: &Style, default_style: &Style) -> String {
-        let should_reset = after.reset ||
+    pub fn compare_ansi(&self, after: &Style) -> String {
+        let should_reset =
             // if it used to be bold and now it's not, reset
-            (self.bold.unwrap_or(false) && !after.bold.unwrap_or(true)) ||
+            (self.bold.unwrap_or_default() && !after.bold.unwrap_or_default()) ||
             // if it used to be italic and now it's not, reset
-            (self.italic.unwrap_or(false) && !after.italic.unwrap_or(true)) ||
+            (self.italic.unwrap_or_default() && !after.italic.unwrap_or_default()) ||
             // if it used to be underlined and now it's not, reset
-            (self.underlined.unwrap_or(false) && !after.underlined.unwrap_or(true)) ||
+            (self.underlined.unwrap_or_default() && !after.underlined.unwrap_or_default()) ||
             // if it used to be strikethrough and now it's not, reset
-            (self.strikethrough.unwrap_or(false) && !after.strikethrough.unwrap_or(true)) ||
+            (self.strikethrough.unwrap_or_default() && !after.strikethrough.unwrap_or_default()) ||
             // if it used to be obfuscated and now it's not, reset
-            (self.obfuscated.unwrap_or(false) && !after.obfuscated.unwrap_or(true));
+            (self.obfuscated.unwrap_or_default() && !after.obfuscated.unwrap_or_default());
 
         let mut ansi_codes = String::new();
 
         let empty_style = Style::empty();
 
-        let (before, after) = if should_reset {
+        let before = if should_reset {
             ansi_codes.push_str(Ansi::RESET);
-            let mut updated_after = if after.reset {
-                default_style.clone()
-            } else {
-                self.clone()
-            };
-            updated_after.apply(after);
-            (&empty_style, updated_after)
+            &empty_style
         } else {
-            (self, after.clone())
+            self
         };
 
         // if bold used to be false/default and now it's true, set bold
-        if !before.bold.unwrap_or(false) && after.bold.unwrap_or(false) {
+        if !before.bold.unwrap_or_default() && after.bold.unwrap_or_default() {
             ansi_codes.push_str(Ansi::BOLD);
         }
         // if italic used to be false/default and now it's true, set italic
-        if !before.italic.unwrap_or(false) && after.italic.unwrap_or(false) {
+        if !before.italic.unwrap_or_default() && after.italic.unwrap_or_default() {
             ansi_codes.push_str(Ansi::ITALIC);
         }
         // if underlined used to be false/default and now it's true, set underlined
-        if !before.underlined.unwrap_or(false) && after.underlined.unwrap_or(false) {
+        if !before.underlined.unwrap_or_default() && after.underlined.unwrap_or_default() {
             ansi_codes.push_str(Ansi::UNDERLINED);
         }
         // if strikethrough used to be false/default and now it's true, set
         // strikethrough
-        if !before.strikethrough.unwrap_or(false) && after.strikethrough.unwrap_or(false) {
+        if !before.strikethrough.unwrap_or_default() && after.strikethrough.unwrap_or_default() {
             ansi_codes.push_str(Ansi::STRIKETHROUGH);
         }
         // if obfuscated used to be false/default and now it's true, set obfuscated
-        if !before.obfuscated.unwrap_or(false) && after.obfuscated.unwrap_or(false) {
+        if !before.obfuscated.unwrap_or_default() && after.obfuscated.unwrap_or_default() {
             ansi_codes.push_str(Ansi::OBFUSCATED);
         }
 
@@ -536,25 +493,22 @@ impl Style {
         ansi_codes
     }
 
-    /// Apply another style to this one
-    pub fn apply(&mut self, style: &Style) {
-        if let Some(color) = &style.color {
-            self.color = Some(color.clone());
-        }
-        if let Some(bold) = &style.bold {
-            self.bold = Some(*bold);
-        }
-        if let Some(italic) = &style.italic {
-            self.italic = Some(*italic);
-        }
-        if let Some(underlined) = &style.underlined {
-            self.underlined = Some(*underlined);
-        }
-        if let Some(strikethrough) = &style.strikethrough {
-            self.strikethrough = Some(*strikethrough);
-        }
-        if let Some(obfuscated) = &style.obfuscated {
-            self.obfuscated = Some(*obfuscated);
+    /// Returns a new style that is a merge of self and other.
+    /// For any field that `other` does not specify (is None), self's value is
+    /// used.
+    pub fn merged_with(&self, other: &Style) -> Style {
+        Style {
+            color: other.color.clone().or(self.color.clone()),
+            shadow_color: other.shadow_color.or(self.shadow_color),
+            bold: other.bold.or(self.bold),
+            italic: other.italic.or(self.italic),
+            underlined: other.underlined.or(self.underlined),
+            strikethrough: other.strikethrough.or(self.strikethrough),
+            obfuscated: other.obfuscated.or(self.obfuscated),
+            click_event: other.click_event.clone().or(self.click_event.clone()),
+            hover_event: other.hover_event.clone().or(self.hover_event.clone()),
+            insertion: other.insertion.clone().or(self.insertion.clone()),
+            font: other.font.clone().or(self.font.clone()),
         }
     }
 
@@ -566,7 +520,14 @@ impl Style {
             ChatFormatting::Underline => self.underlined = Some(true),
             ChatFormatting::Strikethrough => self.strikethrough = Some(true),
             ChatFormatting::Obfuscated => self.obfuscated = Some(true),
-            ChatFormatting::Reset => self.reset = true,
+            ChatFormatting::Reset => {
+                self.color = None;
+                self.bold = None;
+                self.italic = None;
+                self.underlined = None;
+                self.strikethrough = None;
+                self.obfuscated = None;
+            }
             formatter => {
                 // if it's a color, set it
                 if let Some(color) = formatter.color() {
@@ -574,6 +535,48 @@ impl Style {
                 }
             }
         }
+    }
+
+    pub fn get_html_style(&self) -> String {
+        let mut style = String::new();
+        if let Some(color) = &self.color {
+            style.push_str(&format!("color:{};", color.format_value()));
+        }
+        if let Some(bold) = self.bold {
+            style.push_str(&format!(
+                "font-weight:{};",
+                if bold { "bold" } else { "normal" }
+            ));
+        }
+        if let Some(italic) = self.italic {
+            style.push_str(&format!(
+                "font-style:{};",
+                if italic { "italic" } else { "normal" }
+            ));
+        }
+        if let Some(underlined) = self.underlined {
+            style.push_str(&format!(
+                "text-decoration:{};",
+                if underlined { "underline" } else { "none" }
+            ));
+        }
+        if let Some(strikethrough) = self.strikethrough {
+            style.push_str(&format!(
+                "text-decoration:{};",
+                if strikethrough {
+                    "line-through"
+                } else {
+                    "none"
+                }
+            ));
+        }
+        if let Some(obfuscated) = self.obfuscated
+            && obfuscated
+        {
+            style.push_str("filter:blur(2px);");
+        }
+
+        style
     }
 }
 
@@ -589,7 +592,7 @@ impl simdnbt::Deserialize for Style {
         let obfuscated = compound.byte("obfuscated").map(|v| v != 0);
         let color: Option<TextColor> = compound
             .string("color")
-            .and_then(|v| TextColor::parse(v.to_string()));
+            .and_then(|v| TextColor::parse(&v.to_str()));
         Ok(Style {
             color,
             bold,
@@ -605,18 +608,14 @@ impl simdnbt::Deserialize for Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::component::DEFAULT_STYLE;
 
     #[test]
     fn text_color_named_colors() {
-        assert_eq!(TextColor::parse("red".to_string()).unwrap().value, 16733525);
+        assert_eq!(TextColor::parse("red").unwrap().value, 16733525);
     }
     #[test]
     fn text_color_hex_colors() {
-        assert_eq!(
-            TextColor::parse("#a1b2c3".to_string()).unwrap().value,
-            10597059
-        );
+        assert_eq!(TextColor::parse("#a1b2c3").unwrap().value, 10597059);
     }
 
     #[test]
@@ -628,9 +627,10 @@ mod tests {
         };
         let style_b = Style {
             bold: Some(false),
+            italic: Some(true),
             ..Style::default()
         };
-        let ansi_difference = style_a.compare_ansi(&style_b, &Style::default());
+        let ansi_difference = style_a.compare_ansi(&style_b);
         assert_eq!(
             ansi_difference,
             format!(
@@ -647,34 +647,12 @@ mod tests {
             ..Style::default()
         };
         let style_b = Style {
+            bold: Some(true),
             italic: Some(true),
             ..Style::default()
         };
-        let ansi_difference = style_a.compare_ansi(&style_b, &Style::default());
+        let ansi_difference = style_a.compare_ansi(&style_b);
         assert_eq!(ansi_difference, Ansi::ITALIC)
-    }
-
-    #[test]
-    fn ansi_difference_explicit_reset() {
-        let style_a = Style {
-            bold: Some(true),
-            ..Style::empty()
-        };
-        let style_b = Style {
-            italic: Some(true),
-            reset: true,
-            ..Style::empty()
-        };
-        let ansi_difference = style_a.compare_ansi(&style_b, &DEFAULT_STYLE);
-        assert_eq!(
-            ansi_difference,
-            format!(
-                "{reset}{italic}{white}",
-                reset = Ansi::RESET,
-                white = Ansi::rgb(ChatFormatting::White.color().unwrap()),
-                italic = Ansi::ITALIC
-            )
-        )
     }
 
     #[test]

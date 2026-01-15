@@ -1,7 +1,8 @@
-#![feature(trait_upcasting)]
+#![doc = include_str!("../README.md")]
+#![feature(min_specialization)]
 
-/// Representations of various inventory data structures in Minecraft.
 pub mod components;
+pub mod default_components;
 pub mod item;
 pub mod operations;
 mod slot;
@@ -16,7 +17,7 @@ pub use slot::{DataComponentPatch, ItemStack, ItemStackData};
 // https://github.com/rust-lang/rust/issues/61415
 
 /// A fixed-size list of [`ItemStack`]s.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SlotList<const N: usize>([ItemStack; N]);
 impl<const N: usize> Deref for SlotList<N> {
     type Target = [ItemStack; N];
@@ -34,6 +35,11 @@ impl<const N: usize> Default for SlotList<N> {
         SlotList([(); N].map(|_| ItemStack::Empty))
     }
 }
+impl<const N: usize> SlotList<N> {
+    pub fn new(items: [ItemStack; N]) -> Self {
+        SlotList(items)
+    }
+}
 
 impl Menu {
     /// Get the [`Player`] from this [`Menu`].
@@ -42,10 +48,36 @@ impl Menu {
     ///
     /// Will panic if the menu isn't `Menu::Player`.
     pub fn as_player(&self) -> &Player {
+        self.try_as_player()
+            .expect("Called `Menu::as_player` on a menu that wasn't `Player`.")
+    }
+    /// Get the [`Player`] from this [`Menu`], or returns `None` if the menu
+    /// isn't a player menu.
+    pub fn try_as_player(&self) -> Option<&Player> {
         if let Menu::Player(player) = &self {
-            player
+            Some(player)
         } else {
-            unreachable!("Called `Menu::as_player` on a menu that wasn't `Player`.")
+            None
+        }
+    }
+
+    /// Same as [`Menu::as_player`], but returns a mutable reference to the
+    /// [`Player`].
+    ///
+    /// # Panics
+    ///
+    /// Will panic if the menu isn't `Menu::Player`.
+    pub fn as_player_mut(&mut self) -> &mut Player {
+        self.try_as_player_mut()
+            .expect("Called `Menu::as_player_mut` on a menu that wasn't `Player`.")
+    }
+    /// Same as [`Menu::try_as_player`], but returns a mutable reference to the
+    /// [`Player`].
+    pub fn try_as_player_mut(&mut self) -> Option<&mut Player> {
+        if let Menu::Player(player) = self {
+            Some(player)
+        } else {
+            None
         }
     }
 }

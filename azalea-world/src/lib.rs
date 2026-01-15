@@ -10,16 +10,14 @@ pub mod iterators;
 pub mod palette;
 mod world;
 
-use std::backtrace::Backtrace;
-
 pub use bit_storage::BitStorage;
 pub use chunk_storage::{Chunk, ChunkStorage, PartialChunkStorage, Section};
-pub use container::*;
-use thiserror::Error;
+pub use container::{Worlds, WorldName};
 pub use world::*;
 
-#[derive(Error, Debug)]
-pub enum MoveEntityError {
-    #[error("Entity doesn't exist")]
-    EntityDoesNotExist(Backtrace),
-}
+#[deprecated = "renamed to `WorldName`."]
+pub type InstanceName = WorldName;
+#[deprecated = "renamed to `WorldContainer`."]
+pub type InstanceContainer = Worlds;
+#[deprecated = "renamed to `PartialWorld`."]
+pub type PartialInstance = PartialWorld;
