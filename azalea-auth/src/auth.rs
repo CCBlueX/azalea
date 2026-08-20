@@ -30,8 +30,8 @@ pub struct AuthOpts<'a> {
     pub cache_file: Option<PathBuf>,
     /// An override for the Microsoft Client ID to authenticate with.
     ///
-    /// The default client ID is for Nintendo Switch, but you can replace this
-    /// if you'd like authentication to have your own branding.
+    /// The default client ID is our own registered app, but you can replace this
+    /// if you'd like authentication to have different branding.
     ///
     /// For more information about this, see <https://minecraft.wiki/w/Microsoft_authentication#Microsoft_OAuth2_flow>.
     pub client_id: Option<&'a str>,
@@ -126,7 +126,9 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
         let msa_token = &msa.data.access_token;
         trace!("Got access token: {msa_token}");
 
-        let res = get_minecraft_token(&client, msa_token).await?;
+        // `opts.client_id` defaults to `CLIENT_ID`, which is our own registered app, so the
+        // Xbox Live ticket needs the "d=" prefix - see `get_minecraft_token`.
+        let res = get_minecraft_token(&client, msa_token, true).await?;
 
         if opts.check_ownership {
             let has_game = check_ownership(&client, &res.minecraft_access_token).await?;
@@ -169,13 +171,16 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
 /// If you don't have a Microsoft auth token, you can get it from
 /// [`get_ms_link_code`] and then [`get_ms_auth_token`].
 ///
-/// If you got the MSA token from your own app (as opposed to the default
-/// Nintendo Switch one), you may have to prepend "d=" to the token.
+/// `own_app` selects the `RpsTicket` format Xbox Live expects: `true` prepends
+/// "d=" to the token, which is required if the token came from your own
+/// registered app, while `false` sends the token as-is, which is required for
+/// the default Nintendo Switch client ID.
 pub async fn get_minecraft_token(
     client: &reqwest::Client,
     msa: &str,
+    own_app: bool,
 ) -> Result<MinecraftTokenResponse, AuthError> {
-    let xbl_auth = auth_with_xbox_live(client, msa).await?;
+    let xbl_auth = auth_with_xbox_live(client, msa, own_app).await?;
 
     let xsts_token = obtain_xsts_for_minecraft(
         client,
@@ -331,7 +336,7 @@ pub enum GetMicrosoftAuthTokenError {
 ///     res.verification_uri, res.user_code
 /// );
 /// let msa = azalea_auth::get_ms_auth_token(client, res, None).await?;
-/// let minecraft = azalea_auth::get_minecraft_token(client, &msa.data.access_token).await?;
+/// let minecraft = azalea_auth::get_minecraft_token(client, &msa.data.access_token, true).await?;
 /// let profile = azalea_auth::get_profile(&client, &minecraft.minecraft_access_token).await?;
 /// # Ok(())
 /// # }
@@ -489,14 +494,21 @@ pub enum XboxLiveAuthError {
 async fn auth_with_xbox_live(
     client: &reqwest::Client,
     access_token: &str,
+    own_app: bool,
 ) -> Result<ExpiringValue<XboxLiveAuth>, XboxLiveAuthError> {
+    // this value should have "d=" prepended if you're using your own app (as opposed to
+    // the default nintendo switch one)
+    let rps_ticket = if own_app {
+        format!("d={}", access_token)
+    } else {
+        access_token.to_string()
+    };
+
     let auth_json = json!({
         "Properties": {
             "AuthMethod": "RPS",
             "SiteName": "user.auth.xboxlive.com",
-            // this value should have "d=" prepended if you're using your own app (as opposed to
-            // the default nintendo switch one)
-            "RpsTicket": format!("d={}", access_token)
+            "RpsTicket": rps_ticket
         },
         "RelyingParty": "http://auth.xboxlive.com",
         "TokenType": "JWT"

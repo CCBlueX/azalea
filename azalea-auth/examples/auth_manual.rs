@@ -28,6 +28,6 @@ async fn auth() -> Result<ProfileResponse, Box<dyn Error>> {
         res.verification_uri, res.user_code
     );
     let msa = azalea_auth::get_ms_auth_token(&client, res, None).await?;
-    let auth_result = azalea_auth::get_minecraft_token(&client, &msa.data.access_token).await?;
+    let auth_result = azalea_auth::get_minecraft_token(&client, &msa.data.access_token, true).await?;
     Ok(azalea_auth::get_profile(&client, &auth_result.minecraft_access_token).await?)
 }
